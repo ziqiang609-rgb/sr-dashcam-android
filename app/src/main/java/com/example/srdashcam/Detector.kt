@@ -12,7 +12,9 @@ import java.nio.channels.FileChannel
 import kotlin.math.max
 
 /**
- * SSD MobileNet v1 (COCO, 量化版) TFLite 检测器。
+ * EfficientDet-Lite2 (COCO, int8 量化版) TFLite 检测器，输入 448x448 uint8，
+ * 自带 TFLite_Detection_PostProcess 后处理（locations/classes/scores/count，最多 25 个）。
+ * 相比旧 SSD MobileNet v1 300x300，暗光/小目标识别率明显更高。
  * 模型文件 detect.tflite 与 labelmap.txt 由 CI 构建时下载放入 assets，不进仓库。
  * 加载失败时 [loadError] 有值，调用方提示用户，其余功能不受影响。
  */
@@ -22,7 +24,7 @@ class Detector(context: Context) {
     private var labels: List<String> = emptyList()
     val loadError: String?
 
-    private val inputSize = 300
+    private val inputSize = 448
 
     // 多帧稳定：同一目标连续多帧检出才显示，滤掉单帧误报
     private class Track(
@@ -73,10 +75,10 @@ class Detector(context: Context) {
         val input = bitmapToInput(scaled, itp)
         if (scaled !== bitmap) scaled.recycle()
 
-        // SSD 输出：locations[1][10][4] / classes[1][10] / scores[1][10] / count[1]
-        val locations = Array(1) { Array(10) { FloatArray(4) } }
-        val classes = Array(1) { FloatArray(10) }
-        val scores = Array(1) { FloatArray(10) }
+        // EfficientDet 后处理输出：locations[1][25][4] / classes[1][25] / scores[1][25] / count[1]
+        val locations = Array(1) { Array(MAX_DETECTIONS) { FloatArray(4) } }
+        val classes = Array(1) { FloatArray(MAX_DETECTIONS) }
+        val scores = Array(1) { FloatArray(MAX_DETECTIONS) }
         val count = FloatArray(1)
         val outputs = mapOf<Int, Any>(
             0 to locations, 1 to classes, 2 to scores, 3 to count
@@ -88,17 +90,18 @@ class Detector(context: Context) {
         }
 
         val candidates = mutableListOf<Detection>()
-        val n = count[0].toInt().coerceIn(0, 10)
+        val n = count[0].toInt().coerceIn(0, MAX_DETECTIONS)
         for (i in 0 until n) {
             val score = scores[0][i]
             val classIdx = classes[0][i].toInt()
             val labelEn = labels.getOrNull(classIdx) ?: FALLBACK_LABELS[classIdx] ?: continue
             val labelZh = ZH_LABELS[labelEn] ?: continue // 只关心交通相关类别
-            // 分类别置信度阈值：两轮车/行人最容易误报，门槛更高
+            // 分类别置信度阈值：换强模型后回调，暗光下真目标分数偏低；
+            // 误报主要靠大框/宽高比/多帧稳定过滤兜底
             val minScore = when (labelEn) {
-                "bicycle", "motorcycle", "person" -> 0.55f
-                "traffic light", "stop sign" -> 0.50f
-                else -> 0.45f // car / bus / truck
+                "bicycle", "motorcycle", "person" -> 0.45f
+                "traffic light", "stop sign" -> 0.45f
+                else -> 0.40f // car / bus / truck
             }
             if (score < minScore) continue
             val loc = locations[0][i] // top, left, bottom, right（归一化）
@@ -191,10 +194,13 @@ class Detector(context: Context) {
         buffer.order(ByteOrder.nativeOrder())
         val pixels = IntArray(inputSize * inputSize)
         bitmap.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+        // 暗光增强：按整帧平均亮度生成 gamma 查找表（地下车库等场景提亮中暗部），
+        // 亮度正常时为恒等表。448x448 查表开销可忽略。
+        val lut = buildBrightnessLut(pixels)
         for (p in pixels) {
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
+            val r = lut[(p shr 16) and 0xFF]
+            val g = lut[(p shr 8) and 0xFF]
+            val b = lut[p and 0xFF]
             if (quantized) {
                 buffer.put(r.toByte()); buffer.put(g.toByte()); buffer.put(b.toByte())
             } else {
@@ -205,6 +211,37 @@ class Detector(context: Context) {
         }
         buffer.rewind()
         return buffer
+    }
+
+    /**
+     * 暗光增强查找表：抽样算平均亮度，低于 120 时做 gamma 提亮
+     * （越暗 gamma 越小、提亮越强，下限 0.55 防过曝发白），并轻微增益。
+     */
+    private fun buildBrightnessLut(pixels: IntArray): IntArray {
+        var sum = 0L
+        var count = 0
+        var i = 0
+        while (i < pixels.size) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            sum += (r * 299 + g * 587 + b * 114) / 1000
+            count++
+            i += 16 // 每 16 个像素抽样一次，足够估平均亮度
+        }
+        val avg = if (count > 0) (sum / count).toFloat() else 128f
+        val lut = IntArray(256)
+        if (avg >= 120f) {
+            for (v in 0..255) lut[v] = v
+            return lut
+        }
+        val gamma = (avg / 140f).coerceIn(0.55f, 1.0f).toDouble()
+        for (v in 0..255) {
+            val lifted = 255.0 * Math.pow(v / 255.0, gamma) * 1.08
+            lut[v] = lifted.toInt().coerceIn(0, 255)
+        }
+        return lut
     }
 
     /**
@@ -228,6 +265,7 @@ class Detector(context: Context) {
 
     companion object {
         private const val MIN_HITS = 2 // 连续检出帧数达到此值才显示
+        private const val MAX_DETECTIONS = 25 // EfficientDet 后处理最多输出个数
         private val ZH_LABELS = mapOf(
             "person" to "行人",
             "bicycle" to "自行车",
@@ -239,10 +277,10 @@ class Detector(context: Context) {
             "stop sign" to "停车标志"
         )
 
-        // labelmap.txt 缺失时的兜底（COCO SSD MobileNet labelmap 顺序）
+        // labelmap.txt 缺失时的兜底（EfficientDet-Lite2 labelmap 顺序，0-based COCO 90 类表）
         private val FALLBACK_LABELS = mapOf(
-            1 to "person", 2 to "bicycle", 3 to "car", 4 to "motorcycle",
-            6 to "bus", 8 to "truck", 10 to "traffic light", 13 to "stop sign"
+            0 to "person", 1 to "bicycle", 2 to "car", 3 to "motorcycle",
+            5 to "bus", 7 to "truck", 9 to "traffic light", 12 to "stop sign"
         )
     }
 }
