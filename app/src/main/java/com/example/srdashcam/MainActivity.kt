@@ -65,6 +65,8 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private lateinit var recordButton: Button
     private lateinit var detectButton: Button
     private lateinit var segmentButton: Button
+    private lateinit var modelButton: Button
+    private lateinit var modelStatsText: TextView
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var detector: Detector? = null
@@ -99,9 +101,13 @@ class MainActivity : AppCompatActivity(), LocationListener {
         clipStore = ClipStore(this)
         buildUi()
 
-        detector = Detector(this)
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val savedModelId = prefs.getString(PREF_MODEL_ID, Detector.DEFAULT_MODEL_ID)
+            ?: Detector.DEFAULT_MODEL_ID
+        detector = Detector(this, savedModelId)
+        updateModelButton()
         if (detector?.isReady != true) {
-            statusText.text = "感知模型加载失败：${detector?.loadError ?: "未知"}（录像功能可用）"
+            statusText.text = "感知模型加载失败：${detector?.loadError ?: "未知"}（录像功能可用，可点「模型」换一个）"
         }
 
         if (hasPermissions()) {
@@ -130,11 +136,16 @@ class MainActivity : AppCompatActivity(), LocationListener {
             setTextColor(0xFFC8DCF0.toInt()); textSize = 14f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        modelStatsText = TextView(this).apply {
+            text = ""
+            setTextColor(0xFF9FD8FF.toInt()); textSize = 14f
+            setPadding(16, 0, 16, 0)
+        }
         speedText = TextView(this).apply {
             text = "-- km/h"
             setTextColor(0xFFFFFFFF.toInt()); textSize = 22f
         }
-        topBar.addView(statusText); topBar.addView(speedText)
+        topBar.addView(statusText); topBar.addView(modelStatsText); topBar.addView(speedText)
         root.addView(topBar)
 
         val middle = LinearLayout(this).apply {
@@ -183,8 +194,9 @@ class MainActivity : AppCompatActivity(), LocationListener {
         val lockButton = controlButton("🔒 紧急锁定") { lockCurrent() }
         segmentButton = controlButton("分段 2分钟") { cycleSegmentMinutes() }
         detectButton = controlButton("实时感知 开") { toggleDetect() }
+        modelButton = controlButton("模型 Lite2") { showModelPicker() }
         val clipsButton = controlButton("片段") { showClips() }
-        listOf(recordButton, lockButton, segmentButton, detectButton, clipsButton)
+        listOf(recordButton, lockButton, segmentButton, detectButton, modelButton, clipsButton)
             .forEach { controls.addView(it) }
         root.addView(controls)
 
@@ -264,9 +276,12 @@ class MainActivity : AppCompatActivity(), LocationListener {
             val bitmap = imageProxyToBitmap(proxy) ?: return
             val detections = detector!!.detect(bitmap)
             bitmap.recycle()
+            val modelName = detector!!.currentModel.displayName
+            val inferenceMs = detector!!.lastInferenceMs
             runOnUiThread {
                 overlayView.detections = detections
                 srView.detections = detections
+                modelStatsText.text = "$modelName · ${inferenceMs}ms · 检出${detections.size}"
             }
         } catch (_: Exception) {
         } finally {
@@ -396,6 +411,56 @@ class MainActivity : AppCompatActivity(), LocationListener {
         if (!detectEnabled) {
             overlayView.detections = emptyList()
             srView.detections = emptyList()
+        }
+    }
+
+    // ---------- 识别模型切换 ----------
+    private fun updateModelButton() {
+        val name = detector?.currentModel?.displayName ?: "Lite2"
+        modelButton.text = "模型 $name"
+        modelStatsText.text = name
+    }
+
+    private fun showModelPicker() {
+        val models = Detector.MODELS
+        val currentIdx = models.indexOfFirst { it.id == detector?.currentModel?.id }
+        val items = models.map { it.description }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("选择识别模型（切换即时生效）")
+            .setSingleChoiceItems(items, currentIdx) { dialog, which ->
+                dialog.dismiss()
+                switchModel(models[which].id)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun switchModel(modelId: String) {
+        val det = detector ?: return
+        if (det.currentModel.id == modelId && det.isReady) return
+        modelStatsText.text = "模型切换中…"
+        // 与推理共用单线程 executor，天然串行，不会和 detect 并发
+        analysisExecutor.execute {
+            val error = det.switchModel(modelId)
+            runOnUiThread {
+                if (error == null) {
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                        .putString(PREF_MODEL_ID, modelId).apply()
+                    overlayView.detections = emptyList()
+                    srView.detections = emptyList()
+                    updateModelButton()
+                    Toast.makeText(
+                        this, "已切换到 ${det.currentModel.description}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    updateModelButton()
+                    Toast.makeText(
+                        this, "模型切换失败：$error（继续用 ${det.currentModel.displayName}）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
     }
 
@@ -532,6 +597,8 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     companion object {
         private const val REQ_PERMISSIONS = 1001
+        private const val PREFS_NAME = "sr_dashcam"
+        private const val PREF_MODEL_ID = "model_id"
         private val REQUIRED_PERMISSIONS = arrayOf(
             Manifest.permission.CAMERA,
             Manifest.permission.ACCESS_FINE_LOCATION,
