@@ -1,0 +1,56 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Download TFLite model (SSD MobileNet COCO)
+        run: |
+          set -e
+          mkdir -p app/src/main/assets /tmp/model
+          URLS=(
+            "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip"
+            "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip"
+          )
+          ok=""
+          for url in "${URLS[@]}"; do
+            echo "Trying $url"
+            if curl -fL --retry 3 -o /tmp/model/model.zip "$url"; then ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::TFLite 模型下载失败，请检查公开地址是否可用"
+            exit 1
+          fi
+          unzip -o /tmp/model/model.zip -d /tmp/model
+          find /tmp/model -type f | sort
+          cp /tmp/model/detect.tflite app/src/main/assets/detect.tflite
+          cp /tmp/model/labelmap.txt app/src/main/assets/labelmap.txt
+          ls -lh app/src/main/assets/
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SrDashcam-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
