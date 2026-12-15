@@ -24,6 +24,16 @@ class Detector(context: Context) {
 
     private val inputSize = 300
 
+    // 多帧稳定：同一目标连续多帧检出才显示，滤掉单帧误报
+    private class Track(
+        val labelEn: String,
+        var box: RectF,
+        var hits: Int,
+        var misses: Int,
+        var latest: Detection
+    )
+    private val tracks = mutableListOf<Track>()
+
     init {
         var err: String? = null
         try {
@@ -77,14 +87,20 @@ class Detector(context: Context) {
             return emptyList()
         }
 
-        val result = mutableListOf<Detection>()
+        val candidates = mutableListOf<Detection>()
         val n = count[0].toInt().coerceIn(0, 10)
         for (i in 0 until n) {
             val score = scores[0][i]
-            if (score < 0.45f) continue
             val classIdx = classes[0][i].toInt()
             val labelEn = labels.getOrNull(classIdx) ?: FALLBACK_LABELS[classIdx] ?: continue
             val labelZh = ZH_LABELS[labelEn] ?: continue // 只关心交通相关类别
+            // 分类别置信度阈值：两轮车/行人最容易误报，门槛更高
+            val minScore = when (labelEn) {
+                "bicycle", "motorcycle", "person" -> 0.55f
+                "traffic light", "stop sign" -> 0.50f
+                else -> 0.45f // car / bus / truck
+            }
+            if (score < minScore) continue
             val loc = locations[0][i] // top, left, bottom, right（归一化）
             val box = RectF(
                 loc[1].coerceIn(0f, 1f),
@@ -92,8 +108,22 @@ class Detector(context: Context) {
                 loc[3].coerceIn(0f, 1f),
                 loc[2].coerceIn(0f, 1f)
             )
-            if (box.width() <= 0f || box.height() <= 0f) continue
-            result += Detection(
+            val w = box.width()
+            val h = box.height()
+            if (w <= 0.015f || h <= 0.015f) continue
+            // 超大框几乎都是误报（如车内画面被整框识别成自行车）
+            if (w > 0.92f || h > 0.92f || w * h > 0.55f) continue
+            // 类别宽高比合理性：行人/交通灯偏瘦高，车辆偏宽
+            val aspect = w / h
+            val aspectOk = when (labelEn) {
+                "person" -> aspect in 0.15f..1.0f
+                "traffic light" -> aspect in 0.2f..1.2f
+                "stop sign" -> aspect in 0.6f..1.6f
+                "bicycle", "motorcycle" -> aspect in 0.35f..3.2f
+                else -> aspect in 0.6f..4.0f // car / bus / truck
+            }
+            if (!aspectOk) continue
+            candidates += Detection(
                 label = labelZh,
                 labelEn = labelEn,
                 confidence = score,
@@ -101,7 +131,56 @@ class Detector(context: Context) {
                 distanceM = estimateDistanceM(labelEn, box)
             )
         }
-        return result.sortedByDescending { it.confidence }
+        return stabilize(candidates).sortedByDescending { it.confidence }
+    }
+
+    /**
+     * 多帧稳定过滤：与上一帧同类别、IoU>0.3 的目标算同一目标，
+     * 连续检出 [MIN_HITS] 帧才显示；漏检 2 帧后移除。
+     */
+    @Synchronized
+    private fun stabilize(candidates: List<Detection>): List<Detection> {
+        val matched = mutableSetOf<Track>()
+        for (cand in candidates) {
+            val track = tracks
+                .filter { it.labelEn == cand.labelEn && it !in matched }
+                .maxByOrNull { iou(it.box, cand.box) }
+                ?.takeIf { iou(it.box, cand.box) > 0.3f }
+            if (track != null) {
+                track.box = cand.box
+                track.hits += 1
+                track.misses = 0
+                track.latest = cand
+                matched += track
+            } else {
+                val t = Track(cand.labelEn, cand.box, hits = 1, misses = 0, latest = cand)
+                tracks += t
+                matched += t
+            }
+        }
+        val iter = tracks.iterator()
+        while (iter.hasNext()) {
+            val t = iter.next()
+            if (t !in matched) {
+                t.misses += 1
+                t.hits = 0
+                if (t.misses >= 2) iter.remove()
+            }
+        }
+        return tracks.filter { it.hits >= MIN_HITS }.map { it.latest }
+    }
+
+    private fun iou(a: RectF, b: RectF): Float {
+        val left = max(a.left, b.left)
+        val top = max(a.top, b.top)
+        val right = minOf(a.right, b.right)
+        val bottom = minOf(a.bottom, b.bottom)
+        val iw = right - left
+        val ih = bottom - top
+        if (iw <= 0f || ih <= 0f) return 0f
+        val inter = iw * ih
+        val union = a.width() * a.height() + b.width() * b.height() - inter
+        return if (union > 0f) inter / union else 0f
     }
 
     private fun bitmapToInput(bitmap: Bitmap, itp: Interpreter): ByteBuffer {
@@ -148,6 +227,7 @@ class Detector(context: Context) {
     }
 
     companion object {
+        private const val MIN_HITS = 2 // 连续检出帧数达到此值才显示
         private val ZH_LABELS = mapOf(
             "person" to "行人",
             "bicycle" to "自行车",
