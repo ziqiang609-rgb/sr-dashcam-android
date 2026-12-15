@@ -226,13 +226,13 @@ class SrView @JvmOverloads constructor(
         val glassPath = Path().apply {
             moveTo(glassLeft + carW * 0.10f, glassTop)
             lineTo(glassRight - carW * 0.10f, glassTop)
-            quadraticTo(glassRight, glassTop + carH * 0.05f, glassRight, glassTop + carH * 0.16f)
+            quadTo(glassRight, glassTop + carH * 0.05f, glassRight, glassTop + carH * 0.16f)
             lineTo(glassRight, glassBottom - carH * 0.10f)
-            quadraticTo(glassRight, glassBottom, glassRight - carW * 0.10f, glassBottom)
+            quadTo(glassRight, glassBottom, glassRight - carW * 0.10f, glassBottom)
             lineTo(glassLeft + carW * 0.10f, glassBottom)
-            quadraticTo(glassLeft, glassBottom, glassLeft, glassBottom - carH * 0.10f)
+            quadTo(glassLeft, glassBottom, glassLeft, glassBottom - carH * 0.10f)
             lineTo(glassLeft, glassTop + carH * 0.16f)
-            quadraticTo(glassLeft, glassTop + carH * 0.05f, glassLeft + carW * 0.10f, glassTop)
+            quadTo(glassLeft, glassTop + carH * 0.05f, glassLeft + carW * 0.10f, glassTop)
             close()
         }
         fill.color = glass
