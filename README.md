@@ -4,7 +4,7 @@
 
 ## 功能
 
-- **实时感知（真检测，非模拟）**：后置摄像头画面经 TensorFlow Lite EfficientDet-Lite2（COCO，448x448，含暗光增强）模型实时识别汽车、货车、公交、摩托、自行车、行人、交通灯等；画面上画检测框（类别+置信度+估算距离），左侧 SR 俯视图按估算方位/远近显示目标，本车道近距离目标变黄/红提醒。没检测到就显示空。
+- **实时感知（真检测，非模拟）**：后置摄像头画面经 TensorFlow Lite 模型（COCO，含暗光增强）实时识别。底部「模型」按钮可在 4 个识别模型间即时切换对比：EfficientDet-Lite2 448（默认）/ EfficientDet-Lite0 320 / SSD MobileNet v1 300 / YOLOv8n 640；顶部显示当前模型名+推理耗时+检出数，选择会被记住汽车、货车、公交、摩托、自行车、行人、交通灯等；画面上画检测框（类别+置信度+估算距离），左侧 SR 俯视图按估算方位/远近显示目标，本车道近距离目标变黄/红提醒。没检测到就显示空。
 - **行车记录**：循环分段录制（1/2/3 分钟可选，保留最近 6 段未锁定）、紧急锁定当前片段（不被循环覆盖）、片段列表回放/保存到相册/删除。
 - **水印**：界面实时叠加时间 + GPS 车速 + 坐标；每段保存同名 `.txt` 元数据。注意：当前版本水印**未烧录进视频画面**（CameraX 直接录制原始流），回放时以元数据文件为准。
 - **GPS 车速**：无定位显示 `--`；屏幕常亮；切后台自动停录保存并提示。
@@ -25,7 +25,7 @@ debug APK 用调试签名，可直接安装，仅供自己使用，不要分发�
 
 ## 构建
 
-- GitHub Actions：推送到 main 或手动触发 `Build APK`，ubuntu + JDK 17 + Gradle 8.7 构建 debug APK 并上传 artifact。模型文件在构建时从 TensorFlow 官方公开地址下载到 `app/src/main/assets/`（`detect.tflite` + `labelmap.txt`），不进仓库；下载失败构建会明确报错。
+- GitHub Actions：推送到 main 或手动触发 `Build APK`，ubuntu + JDK 17 + Gradle 8.7 构建 debug APK 并上传 artifact。4 个模型文件在构建时下载到 `app/src/main/assets/`（`detect.tflite`、`efficientdet_lite0.tflite`、`ssd_mobilenet.tflite`、`yolov8n.tflite`，共约 28MB，APK 相应变大），不进仓库；下载或大小校验失败构建会明确报错。
 - 本地：Android Studio 打开工程，先按 `app/src/main/assets/README-model.txt` 放好模型文件，再 Run 或 `gradle assembleDebug`。
 
 ## 权限说明
