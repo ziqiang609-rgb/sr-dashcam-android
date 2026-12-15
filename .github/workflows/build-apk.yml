@@ -22,28 +22,34 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Download TFLite model (SSD MobileNet COCO)
+      - name: Download TFLite model (EfficientDet-Lite2 COCO int8)
         run: |
           set -e
           mkdir -p app/src/main/assets /tmp/model
-          URLS=(
-            "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip"
-            "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip"
-          )
-          ok=""
-          for url in "${URLS[@]}"; do
-            echo "Trying $url"
-            if curl -fL --retry 3 -o /tmp/model/model.zip "$url"; then ok=1; break; fi
-          done
-          if [ -z "$ok" ]; then
-            echo "::error::TFLite 模型下载失败，请检查公开地址是否可用"
+          # TFHub 带 detection metadata 的版本：自带 TFLite_Detection_PostProcess 后处理，
+          # 输入 448x448 uint8，输出 locations/classes/scores/count（最多 25 个）。
+          # 注意 MediaPipe 版 efficientdet_lite2.tflite 是原始 anchor 输出、无后处理，不能用。
+          URL="https://tfhub.dev/tensorflow/lite-model/efficientdet/lite2/detection/metadata/1?lite-format=tflite"
+          echo "Downloading $URL"
+          if ! curl -fL --retry 3 -o /tmp/model/detect.tflite "$URL"; then
+            echo "::error::EfficientDet-Lite2 模型下载失败，请检查 TFHub 地址是否可用"
             exit 1
           fi
-          unzip -o /tmp/model/model.zip -d /tmp/model
-          find /tmp/model -type f | sort
+          SIZE=$(stat -c%s /tmp/model/detect.tflite)
+          echo "model size: $SIZE bytes"
+          if [ "$SIZE" -lt 7000000 ]; then
+            echo "::error::模型文件大小异常（$SIZE 字节），疑似下载到错误内容"
+            exit 1
+          fi
+          # labelmap.txt 作为 associated file 附在 tflite 尾部（zip 结构）
+          if ! unzip -o /tmp/model/detect.tflite labelmap.txt -d /tmp/model; then
+            echo "::error::模型内 labelmap.txt 提取失败"
+            exit 1
+          fi
           cp /tmp/model/detect.tflite app/src/main/assets/detect.tflite
           cp /tmp/model/labelmap.txt app/src/main/assets/labelmap.txt
           ls -lh app/src/main/assets/
+          head -15 app/src/main/assets/labelmap.txt
 
       - name: Build debug APK
         run: gradle assembleDebug --stacktrace
