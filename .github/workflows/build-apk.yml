@@ -22,34 +22,66 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Download TFLite model (EfficientDet-Lite2 COCO int8)
+      - name: Download TFLite models (4 models, switchable in app)
         run: |
           set -e
           mkdir -p app/src/main/assets /tmp/model
-          # TFHub 带 detection metadata 的版本：自带 TFLite_Detection_PostProcess 后处理，
-          # 输入 448x448 uint8，输出 locations/classes/scores/count（最多 25 个）。
-          # 注意 MediaPipe 版 efficientdet_lite2.tflite 是原始 anchor 输出、无后处理，不能用。
-          URL="https://tfhub.dev/tensorflow/lite-model/efficientdet/lite2/detection/metadata/1?lite-format=tflite"
-          echo "Downloading $URL"
-          if ! curl -fL --retry 3 -o /tmp/model/detect.tflite "$URL"; then
+          cd /tmp/model
+
+          check_size() {
+            # $1=文件 $2=最小字节 $3=名称
+            SIZE=$(stat -c%s "$1")
+            echo "$3 size: $SIZE bytes"
+            if [ "$SIZE" -lt "$2" ]; then
+              echo "::error::$3 模型文件大小异常（$SIZE 字节），疑似下载到错误内容"
+              exit 1
+            fi
+          }
+
+          # 1) EfficientDet-Lite2 448（默认）：TFHub 带 detection metadata 版，
+          #    自带 TFLite_Detection_PostProcess，输出 locations/classes/scores/count（最多 25）。
+          #    注意 MediaPipe 版 efficientdet_lite2.tflite 是原始 anchor 输出、无后处理，不能用。
+          echo "== EfficientDet-Lite2 =="
+          if ! curl -fL --retry 3 -o detect.tflite \
+            "https://tfhub.dev/tensorflow/lite-model/efficientdet/lite2/detection/metadata/1?lite-format=tflite"; then
             echo "::error::EfficientDet-Lite2 模型下载失败，请检查 TFHub 地址是否可用"
             exit 1
           fi
-          SIZE=$(stat -c%s /tmp/model/detect.tflite)
-          echo "model size: $SIZE bytes"
-          if [ "$SIZE" -lt 7000000 ]; then
-            echo "::error::模型文件大小异常（$SIZE 字节），疑似下载到错误内容"
+          check_size detect.tflite 7000000 "EfficientDet-Lite2"
+
+          # 2) EfficientDet-Lite0 320：TF task library 版，同样自带后处理（最多 25）
+          echo "== EfficientDet-Lite0 =="
+          if ! curl -fL --retry 3 -o efficientdet_lite0.tflite \
+            "https://storage.googleapis.com/download.tensorflow.org/models/tflite/task_library/object_detection/android/lite-model_efficientdet_lite0_detection_metadata_1.tflite"; then
+            echo "::error::EfficientDet-Lite0 模型下载失败"
             exit 1
           fi
-          # labelmap.txt 作为 associated file 附在 tflite 尾部（zip 结构）
-          if ! unzip -o /tmp/model/detect.tflite labelmap.txt -d /tmp/model; then
-            echo "::error::模型内 labelmap.txt 提取失败"
+          check_size efficientdet_lite0.tflite 4000000 "EfficientDet-Lite0"
+
+          # 3) SSD MobileNet v1 300：zip 里解出 detect.tflite 改名（自带后处理，最多 10）。
+          #    解到子目录，避免与 Lite2 的 detect.tflite 同名覆盖。
+          echo "== SSD MobileNet v1 =="
+          if ! curl -fL --retry 3 -o ssd.zip \
+            "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip"; then
+            echo "::error::SSD MobileNet 模型下载失败"
             exit 1
           fi
-          cp /tmp/model/detect.tflite app/src/main/assets/detect.tflite
-          cp /tmp/model/labelmap.txt app/src/main/assets/labelmap.txt
-          ls -lh app/src/main/assets/
-          head -15 app/src/main/assets/labelmap.txt
+          mkdir -p ssd && unzip -o ssd.zip detect.tflite -d ssd
+          mv ssd/detect.tflite ssd_mobilenet.tflite
+          check_size ssd_mobilenet.tflite 4000000 "SSD MobileNet"
+
+          # 4) YOLOv8n 640 float32：无 NMS 原始输出 [1,84,8400]，App 内解码+NMS
+          echo "== YOLOv8n =="
+          if ! curl -fL --retry 3 -o yolov8n.tflite \
+            "https://huggingface.co/hugocornellier/pose_detection-models/resolve/main/yolov8n_float32.tflite"; then
+            echo "::error::YOLOv8n 模型下载失败"
+            exit 1
+          fi
+          check_size yolov8n.tflite 12000000 "YOLOv8n"
+
+          cp detect.tflite efficientdet_lite0.tflite ssd_mobilenet.tflite yolov8n.tflite \
+            "$GITHUB_WORKSPACE/app/src/main/assets/"
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/assets/"
 
       - name: Build debug APK
         run: gradle assembleDebug --stacktrace
