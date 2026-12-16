@@ -20,6 +20,16 @@ class OverlayView @JvmOverloads constructor(
             postInvalidate()
         }
 
+    /** 前车过近预警等级：2 时画面边框红闪。 */
+    @Volatile
+    var alertLevel: Int = 0
+        set(value) {
+            if (field != value) {
+                field = value
+                postInvalidate()
+            }
+        }
+
     private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 5f
     }
@@ -47,6 +57,15 @@ class OverlayView @JvmOverloads constructor(
             val label = "${det.label} ${(det.confidence * 100).toInt()}% · 约${det.distanceM.toInt()}m"
             val ty = (rect.top - 10f).coerceAtLeast(38f)
             canvas.drawText(label, rect.left.coerceAtLeast(4f), ty, textPaint)
+        }
+        // 红色警告：实景画面边框红闪（约 2.5Hz）
+        if (alertLevel == 2 && w > 0 && h > 0) {
+            val phase = (System.currentTimeMillis() % 400L) / 400f
+            boxPaint.color = Color.argb(if (phase < 0.5f) 235 else 60, 255, 60, 45)
+            boxPaint.strokeWidth = 12f
+            canvas.drawRect(6f, 6f, w - 6f, h - 6f, boxPaint)
+            boxPaint.strokeWidth = 5f
+            postInvalidateDelayed(66L)
         }
     }
 }

@@ -12,6 +12,8 @@ import android.graphics.YuvImage
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -66,6 +68,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private lateinit var detectButton: Button
     private lateinit var segmentButton: Button
     private lateinit var modelButton: Button
+    private lateinit var soundButton: Button
     private lateinit var modelStatsText: TextView
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
@@ -85,6 +88,14 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private lateinit var clipStore: ClipStore
     private var locationManager: LocationManager? = null
     @Volatile private var speedKmh: Float? = null
+
+    // 前车过近提示音
+    @Volatile private var alertSoundEnabled = true
+    private var toneGenerator: ToneGenerator? = null
+    private val alertHandler = Handler(Looper.getMainLooper())
+    private var lastBeepAtMs = 0L
+    private var lastBeepLevel = 0
+    private var extremeCloseLatched = false // 静止极近(<3m)只鸣一次，进出区间重置
     @Volatile private var lastLocation: Location? = null
 
     private val clockHandler = Handler(Looper.getMainLooper())
@@ -102,6 +113,8 @@ class MainActivity : AppCompatActivity(), LocationListener {
         buildUi()
 
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        alertSoundEnabled = prefs.getBoolean(PREF_ALERT_SOUND, true)
+        updateSoundButton()
         val savedModelId = prefs.getString(PREF_MODEL_ID, Detector.DEFAULT_MODEL_ID)
             ?: Detector.DEFAULT_MODEL_ID
         detector = Detector(this, savedModelId)
@@ -132,7 +145,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
             setPadding(24, 10, 24, 10)
         }
         statusText = TextView(this).apply {
-            text = "SR行车记录仪 · 单摄像头感知，距离为估算，不能替代驾驶判断"
+            text = "SR行车记录仪 · 单摄像头感知，距离为单目估算，不能替代驾驶判断"
             setTextColor(0xFFC8DCF0.toInt()); textSize = 14f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -195,8 +208,9 @@ class MainActivity : AppCompatActivity(), LocationListener {
         segmentButton = controlButton("分段 2分钟") { cycleSegmentMinutes() }
         detectButton = controlButton("实时感知 开") { toggleDetect() }
         modelButton = controlButton("模型 Lite2") { showModelPicker() }
+        soundButton = controlButton("提示音 开") { toggleAlertSound() }
         val clipsButton = controlButton("片段") { showClips() }
-        listOf(recordButton, lockButton, segmentButton, detectButton, modelButton, clipsButton)
+        listOf(recordButton, lockButton, segmentButton, detectButton, modelButton, soundButton, clipsButton)
             .forEach { controls.addView(it) }
         root.addView(controls)
 
@@ -206,7 +220,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private fun controlButton(text: String, onClick: () -> Unit): Button =
         Button(this).apply {
             this.text = text
-            textSize = 16f
+            textSize = 15f
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(8, 0, 8, 0) }
@@ -282,6 +296,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
                 overlayView.detections = detections
                 srView.detections = detections
                 modelStatsText.text = "$modelName · ${inferenceMs}ms · 检出${detections.size}"
+                evaluateFrontVehicleAlert(detections)
             }
         } catch (_: Exception) {
         } finally {
@@ -411,6 +426,100 @@ class MainActivity : AppCompatActivity(), LocationListener {
         if (!detectEnabled) {
             overlayView.detections = emptyList()
             srView.detections = emptyList()
+            clearFrontVehicleAlert()
+        }
+    }
+
+    // ---------- 前车过近提示音 ----------
+    private fun updateSoundButton() {
+        if (::soundButton.isInitialized) {
+            soundButton.text = if (alertSoundEnabled) "提示音 开" else "提示音 关"
+        }
+    }
+
+    private fun toggleAlertSound() {
+        alertSoundEnabled = !alertSoundEnabled
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putBoolean(PREF_ALERT_SOUND, alertSoundEnabled).apply()
+        updateSoundButton()
+        if (alertSoundEnabled) beep(1) // 开启时短鸣一声确认音量
+    }
+
+    private fun clearFrontVehicleAlert() {
+        srView.alertLevel = 0
+        srView.alertDistanceM = null
+        overlayView.alertLevel = 0
+        lastBeepLevel = 0
+        extremeCloseLatched = false
+    }
+
+    /**
+     * 本车道前方最近车辆过近预警（距离为单目估算，仅作提醒）：
+     * 黄：距离<12m 或 TTC<2.5s；红：距离<6m 或 TTC<1.5s（TTC≈距离/自车速度）。
+     * 同等级蜂鸣至少间隔 1s，升级立即鸣；车速<5km/h 不鸣（排队不吵），
+     * 但距离极近<3m 时短鸣一次（离开区间后才可再鸣）。
+     */
+    private fun evaluateFrontVehicleAlert(detections: List<Detection>) {
+        val front = detections
+            .filter { it.inOwnLane && it.labelEn in FRONT_VEHICLE_LABELS }
+            .minByOrNull { it.distanceM }
+        if (front == null) {
+            clearFrontVehicleAlert()
+            return
+        }
+        val distM = front.distanceM
+        val speed = speedKmh ?: 0f
+        val speedMs = speed / 3.6f
+        val ttcSec = if (speedMs > 0.5f) distM / speedMs else Float.MAX_VALUE
+        val level = when {
+            distM < 6f || ttcSec < 1.5f -> 2
+            distM < 12f || ttcSec < 2.5f -> 1
+            else -> 0
+        }
+        srView.alertLevel = level
+        srView.alertDistanceM = if (level > 0) distM else null
+        overlayView.alertLevel = level
+        if (distM >= 3.5f) extremeCloseLatched = false
+        if (level == 0 || !alertSoundEnabled) {
+            if (level == 0) lastBeepLevel = 0
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (speed < 5f) {
+            // 静止/低速：只在极近<3m 时短鸣一次
+            if (distM < 3f && !extremeCloseLatched) {
+                extremeCloseLatched = true
+                beep(1)
+                lastBeepAtMs = now
+                lastBeepLevel = level
+            }
+            return
+        }
+        val escalated = level > lastBeepLevel
+        if (escalated || now - lastBeepAtMs >= 1000L) {
+            beep(level)
+            lastBeepAtMs = now
+            lastBeepLevel = level
+        }
+    }
+
+    /** 蜂鸣：黄=一声短鸣，红=三声急促连鸣。 */
+    private fun beep(level: Int) {
+        try {
+            val tg = toneGenerator ?: ToneGenerator(AudioManager.STREAM_ALARM, 100)
+                .also { toneGenerator = it }
+            if (level >= 2) {
+                repeat(3) { i ->
+                    alertHandler.postDelayed({
+                        try { tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 160) }
+                        catch (_: Exception) {}
+                    }, i * 220L)
+                }
+            } else {
+                tg.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
+            }
+        } catch (_: Exception) {
+            // 无音频设备/被系统拒绝时静默，视觉红闪仍在
         }
     }
 
@@ -551,6 +660,8 @@ class MainActivity : AppCompatActivity(), LocationListener {
     override fun onLocationChanged(location: Location) {
         lastLocation = location
         speedKmh = if (location.hasSpeed()) location.speed * 3.6f else null
+        // SR 动感：真实 GPS 车速驱动地面滚动；无速度则静止
+        if (::srView.isInitialized) srView.speedKmh = speedKmh
     }
 
     @Deprecated("Deprecated in Java")
@@ -568,6 +679,12 @@ class MainActivity : AppCompatActivity(), LocationListener {
     }
 
     private fun updateWatermark() {
+        // GPS 超过 5 秒无更新视为信号丢失：车速清零，SR 动感停下，不编造速度
+        val loc = lastLocation
+        if (loc != null && System.currentTimeMillis() - loc.time > 5000L) {
+            speedKmh = null
+            if (::srView.isInitialized) srView.speedKmh = null
+        }
         watermarkText.text = watermarkLine()
         speedText.text = speedKmh?.let { "${it.toInt()} km/h" } ?: "-- km/h"
         if (recording != null) {
@@ -590,6 +707,9 @@ class MainActivity : AppCompatActivity(), LocationListener {
         clockHandler.removeCallbacks(clockRunnable)
         segmentRunnable?.let { segmentHandler.removeCallbacks(it) }
         locationManager?.removeUpdates(this)
+        alertHandler.removeCallbacksAndMessages(null)
+        toneGenerator?.release()
+        toneGenerator = null
         detector?.close()
         analysisExecutor.shutdown()
         super.onDestroy()
@@ -599,6 +719,8 @@ class MainActivity : AppCompatActivity(), LocationListener {
         private const val REQ_PERMISSIONS = 1001
         private const val PREFS_NAME = "sr_dashcam"
         private const val PREF_MODEL_ID = "model_id"
+        private const val PREF_ALERT_SOUND = "alert_sound"
+        private val FRONT_VEHICLE_LABELS = setOf("car", "truck", "bus", "motorcycle")
         private val REQUIRED_PERMISSIONS = arrayOf(
             Manifest.permission.CAMERA,
             Manifest.permission.ACCESS_FINE_LOCATION,

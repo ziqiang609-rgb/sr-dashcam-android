@@ -12,6 +12,7 @@ import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.View
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * SR 俯视图（小鹏 SR 风格渲染）：深蓝渐变地面、本车黑色俯视轿车、
@@ -30,6 +31,34 @@ class SrView @JvmOverloads constructor(
             postInvalidate()
         }
 
+    /** GPS 车速 km/h，null=无定位（静止渲染，不编造速度）。 */
+    @Volatile
+    var speedKmh: Float? = null
+        set(value) {
+            field = value
+            postInvalidate()
+        }
+
+    /** 前车过近预警等级：0 无，1 黄色预警，2 红色警告（红闪）。 */
+    @Volatile
+    var alertLevel: Int = 0
+        set(value) {
+            if (field != value) {
+                field = value
+                postInvalidate()
+            }
+        }
+
+    /** 最近前车估算距离（米），null=无前车。 */
+    @Volatile
+    var alertDistanceM: Float? = null
+
+    // 动感动画状态（仅 UI 线程 onDraw 内推进）
+    private var scrollPx = 0f          // 地面滚动累计像素
+    private var wheelAngleDeg = 0f    // 本车车轮转角
+    private var displaySpeedKmh = 0f   // 平滑后的显示车速，避免 GPS 跳变
+    private var lastFrameAtMs = 0L
+
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -45,6 +74,24 @@ class SrView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0 || h <= 0) return
 
+        // ---- 动感推进：车速>0 时地面向下滚、本车浮动、车轮转；静止停 ----
+        val nowMs = System.currentTimeMillis()
+        val dtSec = if (lastFrameAtMs == 0L) 0f
+            else ((nowMs - lastFrameAtMs).coerceIn(0L, 100L)) / 1000f
+        lastFrameAtMs = nowMs
+        val targetSpeed = (speedKmh ?: 0f).coerceAtLeast(0f)
+        // 平滑趋近真实车速（约 0.5s 时间常数），起步/停车不突跳
+        displaySpeedKmh += (targetSpeed - displaySpeedKmh) * min(1f, dtSec * 2.5f)
+        if (displaySpeedKmh < 0.3f && targetSpeed < 0.3f) displaySpeedKmh = 0f
+        val speedMs = displaySpeedKmh / 3.6f
+        // 滚动速度与车速成正比（近似地面像素/米，封顶防眩晕）
+        scrollPx += speedMs * dtSec * h * 0.055f
+        wheelAngleDeg = (wheelAngleDeg + speedMs * dtSec * 140f) % 360f
+        val moving = displaySpeedKmh > 0.5f
+        // 本车轻微浮动：幅度随车速略增，频率约 2Hz
+        val bobAmp = if (moving) min(3.5f, 1f + displaySpeedKmh * 0.04f) else 0f
+        val egoBob = sin(nowMs / 1000.0 * 12.6).toFloat() * bobAmp
+
         drawGround(canvas, w, h)
 
         val cx = w / 2f
@@ -52,6 +99,7 @@ class SrView @JvmOverloads constructor(
         val laneHalf = min(w * 0.17f, 96f)
 
         drawLaneLines(canvas, w, h, cx, laneHalf)
+        drawScrollingGround(canvas, w, h, cx, laneHalf)
         drawDistanceHints(canvas, w, h, egoY)
 
         // 检测目标（远的先画，近的后画，避免遮挡关系反了）
@@ -84,19 +132,88 @@ class SrView @JvmOverloads constructor(
             )
         }
 
-        // 本车：黑色俯视轿车
+        // 本车：黑色俯视轿车（行驶时轻微浮动 + 车轮转动）
         drawCar(
-            canvas, cx, egoY,
+            canvas, cx, egoY + egoBob,
             carW = 62f, carH = 136f,
             body = Color.rgb(28, 30, 34),
             bodyDark = Color.rgb(8, 9, 11),
             glass = Color.rgb(5, 6, 8),
-            risk = 0, ego = true
+            risk = 0, ego = true, wheelAngleDeg = wheelAngleDeg
         )
 
         if (detections.isEmpty()) {
             val t = "SR · 未检测到目标"
             canvas.drawText(t, cx - textPaint.measureText(t) / 2, 46f, textPaint)
+        }
+
+        // 前车过近预警横幅 + 红闪边框
+        if (alertLevel > 0) {
+            val distTxt = alertDistanceM?.let { " 约${it.toInt()}m" } ?: ""
+            val warn = if (alertLevel == 2) "⚠ 前车过近$distTxt" else "前车较近$distTxt"
+            val warnPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (alertLevel == 2) Color.rgb(255, 90, 75) else Color.rgb(255, 200, 60)
+                textSize = 32f; isFakeBoldText = true
+                setShadowLayer(6f, 0f, 0f, Color.BLACK)
+            }
+            canvas.drawText(warn, cx - warnPaint.measureText(warn) / 2, 48f, warnPaint)
+            if (alertLevel == 2) {
+                // 约 2.5Hz 红闪
+                val phase = (nowMs % 400L) / 400f
+                val alpha = if (phase < 0.5f) 230 else 60
+                stroke.color = Color.argb(alpha, 255, 60, 45)
+                stroke.strokeWidth = 10f
+                canvas.drawRect(5f, 5f, w - 5f, h - 5f, stroke)
+            }
+        }
+
+        // 距离来源注明（单目估算）
+        val note = "距离为单目估算"
+        canvas.drawText(note, w - smallTextPaint.measureText(note) - 10f, h - 12f, smallTextPaint)
+
+        // 行驶中或红闪时持续刷新动画帧（约 30fps）；静止且无警告时停，省电
+        if (moving || alertLevel == 2) {
+            postInvalidateDelayed(33L)
+        } else {
+            lastFrameAtMs = 0L
+        }
+    }
+
+    /**
+     * 滚动地面标记：车道内虚线段 + 地面横向细纹随车速向下移动，
+     * 制造自车前进的动感。静止时 scrollPx 不变，画面静止。
+     */
+    private fun drawScrollingGround(canvas: Canvas, w: Float, h: Float, cx: Float, laneHalf: Float) {
+        val dashLen = h * 0.055f
+        val gapLen = h * 0.075f
+        val period = dashLen + gapLen
+        val offset = scrollPx % period
+        // 相邻车道分界虚线（本车道两侧外一车道处），带透视收拢
+        stroke.strokeWidth = 4f
+        stroke.color = Color.argb(170, 240, 246, 255)
+        for (off in listOf(-laneHalf * 2f, laneHalf * 2f)) {
+            var y = -period + offset
+            while (y < h) {
+                val y2 = y + dashLen
+                fun laneX(yy: Float): Float {
+                    val t = ((h - yy) / h).coerceIn(0f, 1f)
+                    return cx + off * (1f - t * 0.55f)
+                }
+                canvas.drawLine(laneX(y), y, laneX(y2), y2, stroke)
+                y += period
+            }
+        }
+        // 地面横向细纹（路面接缝感），随滚动下移、近处更疏更亮
+        val rowPeriod = h * 0.16f
+        val rowOffset = scrollPx % rowPeriod
+        var ry = -rowPeriod + rowOffset
+        while (ry < h) {
+            val t = (ry / h).coerceIn(0f, 1f)
+            stroke.color = Color.argb((18 + t * 42).toInt(), 170, 205, 255)
+            stroke.strokeWidth = 2f
+            val inset = w * 0.5f * (1f - t * 0.55f)
+            canvas.drawLine(cx - inset, ry, cx + inset, ry, stroke)
+            ry += rowPeriod
         }
     }
 
@@ -168,7 +285,7 @@ class SrView @JvmOverloads constructor(
         canvas: Canvas, cx: Float, cy: Float,
         carW: Float, carH: Float,
         body: Int, bodyDark: Int, glass: Int,
-        risk: Int, ego: Boolean = false
+        risk: Int, ego: Boolean = false, wheelAngleDeg: Float = 0f
     ) {
         val left = cx - carW / 2
         val top = cy - carH / 2
@@ -194,13 +311,23 @@ class SrView @JvmOverloads constructor(
             RectF(left + 4f, top + 10f, right + 4f, bottom + 12f), radius, radius, fill
         )
 
-        // 四轮
+        // 四轮（本车行驶时轮面亮纹随转角滚动，营造转动感）
         fill.color = Color.rgb(18, 19, 22)
         val wheelW = carW * 0.13f
         val wheelH = carH * 0.15f
         for (wx in listOf(left - wheelW * 0.35f, right - wheelW * 0.65f)) {
             for (wy in listOf(top + carH * 0.13f, bottom - carH * 0.13f - wheelH)) {
                 canvas.drawRoundRect(RectF(wx, wy, wx + wheelW, wy + wheelH), 4f, 4f, fill)
+                if (ego) {
+                    // 轮胎横纹：相位随转角在轮高内循环下移
+                    val phase = ((wheelAngleDeg % 60f) / 60f) * wheelH
+                    fill.color = Color.argb(150, 170, 185, 205)
+                    for (k in -1..1) {
+                        val ty = wy + ((phase + k * wheelH / 3f) % wheelH)
+                        canvas.drawRect(wx + 1f, ty, wx + wheelW - 1f, ty + 2.5f, fill)
+                    }
+                    fill.color = Color.rgb(18, 19, 22)
+                }
             }
         }
 
