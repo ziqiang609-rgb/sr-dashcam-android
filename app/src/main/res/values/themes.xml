@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.SrDashcam" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#0B0F14</item>
-        <item name="android:statusBarColor">#0B0F14</item>
-        <item name="android:navigationBarColor">#0B0F14</item>
+        <item name="android:windowBackground">#E9E2F4</item>
+        <item name="android:statusBarColor">#E9E2F4</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">#BCC7E8</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 </resources>
