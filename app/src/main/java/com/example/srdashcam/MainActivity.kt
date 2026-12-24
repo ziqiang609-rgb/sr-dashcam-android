@@ -8,6 +8,8 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.graphics.YuvImage
 import android.location.Location
 import android.location.LocationListener
@@ -18,6 +20,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.Surface
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
@@ -53,8 +57,11 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * SR 行车记录仪：左侧 SR 俯视图（真实检测），右侧摄像头实景 + 检测框，
- * 底部控制栏（录制/锁定/分段时长/片段/感知开关），顶部状态与水印信息。
+ * SR 行车记录仪 2.2（openpilot 风格竖屏界面）：
+ * 全屏蓝色轨迹带感知显示（真实检测）+ 左上大号 GPS 车速 + 左右半透明参数卡
+ * （左：模型/推理耗时/检出数；右：前车距离估算/前车速估算）+ 右下摄像头小窗
+ * （实景 + 检测框 + 水印）+ 底部两行按钮（录制/锁定一屏可见）。
+ * 只显示感知，不控制车辆；无定位车速显示 --，距离/前车速均为估算并标注。
  */
 class MainActivity : AppCompatActivity(), LocationListener {
 
@@ -70,6 +77,13 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private lateinit var modelButton: Button
     private lateinit var soundButton: Button
     private lateinit var modelStatsText: TextView
+    private lateinit var gpsPillText: TextView
+    private lateinit var leftModelText: TextView
+    private lateinit var frontDistText: TextView
+    private lateinit var frontSpeedText: TextView
+    private lateinit var frontStateText: TextView
+    private lateinit var alertBanner: TextView
+    private var lastDetectCount: Int? = null
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var detector: Detector? = null
@@ -97,6 +111,12 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private var lastBeepLevel = 0
     private var extremeCloseLatched = false // 静止极近(<3m)只鸣一次，进出区间重置
     @Volatile private var lastLocation: Location? = null
+
+    // 前车速估算：由估算距离变化率 + 自车 GPS 车速推算（见 updateFrontEstimate）
+    private var lastFrontDistM: Float? = null
+    private var lastFrontSampleAtMs = 0L
+    private var frontSpeedEstKmh: Float? = null
+    private var shownFrontDistM: Float? = null
 
     private val clockHandler = Handler(Looper.getMainLooper())
     private val clockRunnable = object : Runnable {
@@ -132,52 +152,131 @@ class MainActivity : AppCompatActivity(), LocationListener {
         clockHandler.post(clockRunnable)
     }
 
-    // ---------- UI ----------
+    // ---------- UI（2.2 openpilot 风格竖屏） ----------
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun pillBg(color: Int, radiusDp: Int = 24): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(color)
+        }
+
+    private fun appVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "2.2"
+    } catch (_: Exception) {
+        "2.2"
+    }
+
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF0B0F14.toInt())
+        val heightDp = resources.displayMetrics.heightPixels /
+            resources.displayMetrics.density
+        // 参数卡位置随屏高微调，保证小屏上不与摄像头小窗/按钮重叠
+        val cardTopDp = (heightDp * 0.32f).toInt().coerceIn(228, 262)
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(0xFFE9E2F4.toInt())
         }
 
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(24, 10, 24, 10)
-        }
-        statusText = TextView(this).apply {
-            text = "SR行车记录仪 · 单摄像头感知，距离为单目估算，不能替代驾驶判断"
-            setTextColor(0xFFC8DCF0.toInt()); textSize = 14f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        modelStatsText = TextView(this).apply {
-            text = ""
-            setTextColor(0xFF9FD8FF.toInt()); textSize = 14f
-            setPadding(16, 0, 16, 0)
-        }
-        speedText = TextView(this).apply {
-            text = "-- km/h"
-            setTextColor(0xFFFFFFFF.toInt()); textSize = 22f
-        }
-        topBar.addView(statusText); topBar.addView(modelStatsText); topBar.addView(speedText)
-        root.addView(topBar)
-
-        val middle = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        // 全屏轨迹带背景（感知显示）
+        srView = SrView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        srView = SrView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.38f)
+        root.addView(srView)
+
+        // 左上：感知状态 + 大号 GPS 车速 + 来源/版本胶囊
+        val topLeft = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            )
         }
+        statusText = TextView(this).apply {
+            text = "● 感知中"
+            setTextColor(0xFF2E7D4F.toInt()); textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val speedRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+        }
+        speedText = TextView(this).apply {
+            text = "--"
+            setTextColor(0xFF1B2436.toInt()); textSize = 76f
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+        }
+        val speedUnit = TextView(this).apply {
+            text = " km/h"
+            setTextColor(0xFF5A6B8C.toInt()); textSize = 18f
+            setPadding(0, 0, 0, dp(12))
+        }
+        speedRow.addView(speedText); speedRow.addView(speedUnit)
+        gpsPillText = TextView(this).apply {
+            text = "无定位 · v${appVersion()}"
+            setTextColor(0xFF3D4E73.toInt()); textSize = 12f
+            background = pillBg(0xB3FFFFFF.toInt(), 14)
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        topLeft.addView(statusText); topLeft.addView(speedRow); topLeft.addView(gpsPillText)
+        root.addView(topLeft)
+
+        // 左参数卡：模型名 / 推理耗时 / 检出数（真实值）
+        val leftCard = cardLayout(Gravity.TOP or Gravity.START, cardTopDp)
+        leftCard.addView(cardTitle("模型", alignEnd = false))
+        leftModelText = cardValue("Lite2", alignEnd = false)
+        leftCard.addView(leftModelText)
+        modelStatsText = cardSub("推理 -- ms · 检出 --", alignEnd = false)
+        leftCard.addView(modelStatsText)
+        root.addView(leftCard)
+
+        // 右参数卡：前车距离估算 / 前车速估算（算不出显示 --，不模拟填充）
+        val rightCard = cardLayout(Gravity.TOP or Gravity.END, cardTopDp)
+        rightCard.addView(cardTitle("前车距离估算", alignEnd = true))
+        frontDistText = cardValue("-- m", alignEnd = true)
+        rightCard.addView(frontDistText)
+        frontSpeedText = cardSub("前车速估算 -- km/h", alignEnd = true)
+        rightCard.addView(frontSpeedText)
+        frontStateText = cardSub("未检测到前车", alignEnd = true)
+        rightCard.addView(frontStateText)
+        root.addView(rightCard)
+
+        // 前车过近横幅（参数卡下方居中，平时隐藏）
+        alertBanner = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(0xFFFFFFFF.toInt()); textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(16), dp(7), dp(16), dp(7))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = dp(cardTopDp + 122) }
+        }
+        root.addView(alertBanner)
+
+        // 右下摄像头小窗：实景 + 检测框 + 水印（竖屏 3:4，贴近直立画面比例）
         val previewFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.62f)
+            background = pillBg(0xFF10151F.toInt(), 14)
+            clipToOutline = true
+            layoutParams = FrameLayout.LayoutParams(dp(108), dp(144),
+                Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(14), dp(134))
+            }
         }
         previewView = PreviewView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            // TextureView 模式：小窗圆角裁剪与竖屏旋转都按普通 View 处理
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         overlayView = OverlayView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -185,47 +284,130 @@ class MainActivity : AppCompatActivity(), LocationListener {
             )
         }
         watermarkText = TextView(this).apply {
-            setTextColor(0xFFFFFFFF.toInt()); textSize = 15f
-            setShadowLayer(6f, 0f, 0f, 0xFF000000.toInt())
+            setTextColor(0xFFFFFFFF.toInt()); textSize = 10f
+            setShadowLayer(4f, 0f, 0f, 0xFF000000.toInt())
+            maxLines = 2
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START
-            ).apply { setMargins(20, 0, 0, 16) }
+            ).apply { setMargins(dp(6), 0, dp(6), dp(5)) }
         }
         previewFrame.addView(previewView)
         previewFrame.addView(overlayView)
         previewFrame.addView(watermarkText)
-        middle.addView(srView); middle.addView(previewFrame)
-        root.addView(middle)
+        root.addView(previewFrame)
 
+        // 底部按钮两行：一行录制/锁定（大），一行其余功能，一屏可见
         val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(16, 12, 16, 16)
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(6), dp(12), dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
         }
-        recordButton = controlButton("● 开始录制") { toggleRecording() }
-        val lockButton = controlButton("🔒 紧急锁定") { lockCurrent() }
-        segmentButton = controlButton("分段 2分钟") { cycleSegmentMinutes() }
-        detectButton = controlButton("实时感知 开") { toggleDetect() }
-        modelButton = controlButton("模型 Lite2") { showModelPicker() }
-        soundButton = controlButton("提示音 开") { toggleAlertSound() }
-        val clipsButton = controlButton("片段") { showClips() }
-        listOf(recordButton, lockButton, segmentButton, detectButton, modelButton, soundButton, clipsButton)
-            .forEach { controls.addView(it) }
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        recordButton = controlButton(
+            "● 开始录制", weight = 1.35f, heightDp = 52,
+            bg = 0xE6E5484D.toInt(), fg = 0xFFFFFFFF.toInt(), sizeSp = 16f
+        ) { toggleRecording() }
+        val lockButton = controlButton(
+            "🔒 紧急锁定", weight = 1f, heightDp = 52,
+            bg = 0xD91B2436.toInt(), fg = 0xFFFFFFFF.toInt(), sizeSp = 16f
+        ) { lockCurrent() }
+        row1.addView(recordButton); row1.addView(lockButton)
+        controls.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        segmentButton = smallButton("分段2分") { cycleSegmentMinutes() }
+        detectButton = smallButton("感知 开") { toggleDetect() }
+        modelButton = smallButton("模型Lite2") { showModelPicker() }
+        soundButton = smallButton("提示音 开") { toggleAlertSound() }
+        val clipsButton = smallButton("片段") { showClips() }
+        listOf(segmentButton, detectButton, modelButton, soundButton, clipsButton)
+            .forEach { row2.addView(it) }
+        controls.addView(row2)
         root.addView(controls)
 
         setContentView(root)
     }
 
-    private fun controlButton(text: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            this.text = text
-            textSize = 15f
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(8, 0, 8, 0) }
-            setOnClickListener { onClick() }
+    private fun cardLayout(cardGravity: Int, topDp: Int): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillBg(0xA6FFFFFF.toInt(), 18) // 半透明白卡
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = FrameLayout.LayoutParams(dp(140),
+                ViewGroup.LayoutParams.WRAP_CONTENT, cardGravity).apply {
+                topMargin = dp(topDp)
+                if (cardGravity and Gravity.END != 0) rightMargin = dp(16) else leftMargin = dp(16)
+            }
         }
+
+    private fun cardTitle(text: String, alignEnd: Boolean): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(0xFF71809E.toInt()); textSize = 12f
+        if (alignEnd) textAlignment = View.TEXT_ALIGNMENT_TEXT_END
+    }
+
+    private fun cardValue(text: String, alignEnd: Boolean): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(0xFF1B2436.toInt()); textSize = 24f
+        typeface = Typeface.DEFAULT_BOLD
+        if (alignEnd) textAlignment = View.TEXT_ALIGNMENT_TEXT_END
+    }
+
+    private fun cardSub(text: String, alignEnd: Boolean): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(0xFF46587A.toInt()); textSize = 13f
+        setPadding(0, dp(3), 0, 0)
+        if (alignEnd) textAlignment = View.TEXT_ALIGNMENT_TEXT_END
+    }
+
+    private fun controlButton(
+        text: String, weight: Float, heightDp: Int, bg: Int, fg: Int, sizeSp: Float,
+        onClick: () -> Unit
+    ): Button = Button(this).apply {
+        this.text = text
+        textSize = sizeSp
+        setTextColor(fg)
+        typeface = Typeface.DEFAULT_BOLD
+        background = pillBg(bg, 26)
+        isAllCaps = false
+        setSingleLine(true)
+        setPadding(dp(4), 0, dp(4), 0)
+        layoutParams = LinearLayout.LayoutParams(0, dp(heightDp), weight)
+            .apply { setMargins(dp(4), 0, dp(4), 0) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun smallButton(text: String, onClick: () -> Unit): Button =
+        controlButton(
+            text, weight = 1f, heightDp = 44,
+            bg = 0xC7FFFFFF.toInt(), fg = 0xFF26324D.toInt(), sizeSp = 12.5f,
+            onClick = onClick
+        )
+
+    /** 顶部感知状态：只写真实状态（感知中/未检测到目标/感知已关），不写控制类文案。 */
+    private fun refreshStatus() {
+        if (!::statusText.isInitialized) return
+        if (detector?.isReady != true) return // 模型失败原因已写在状态行，不覆盖
+        val rec = if (recording != null) "录制中 · " else ""
+        statusText.text = when {
+            !detectEnabled -> "● ${rec}感知已关"
+            lastDetectCount == null -> "● ${rec}感知中"
+            lastDetectCount == 0 -> "● ${rec}感知中 · 未检测到目标"
+            else -> "● ${rec}感知中 · 检出$lastDetectCount"
+        }
+        statusText.setTextColor(
+            if (detectEnabled) 0xFF2E7D4F.toInt() else 0xFF71809E.toInt()
+        )
+    }
 
     // ---------- 权限 ----------
     private fun hasPermissions(): Boolean = REQUIRED_PERMISSIONS.all {
@@ -253,10 +435,17 @@ class MainActivity : AppCompatActivity(), LocationListener {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
+            // 竖屏锁定：预览/分析/录制统一目标旋转为当前显示方向（竖屏 ROTATION_0），
+            // 分析帧再按 rotationDegrees 校正为直立图，检测框坐标与小窗画面同向
+            @Suppress("DEPRECATION")
+            val rotation = windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_0
+            val preview = Preview.Builder()
+                .setTargetRotation(rotation)
+                .build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
             val analysis = ImageAnalysis.Builder()
+                .setTargetRotation(rotation)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
             analysis.setAnalyzer(analysisExecutor) { proxy -> analyzeFrame(proxy) }
@@ -264,7 +453,9 @@ class MainActivity : AppCompatActivity(), LocationListener {
             val recorder = Recorder.Builder()
                 .setQualitySelector(QualitySelector.from(Quality.HD))
                 .build()
-            videoCapture = VideoCapture.withOutput(recorder)
+            videoCapture = VideoCapture.withOutput(recorder).also {
+                it.targetRotation = rotation
+            }
 
             try {
                 provider.unbindAll()
@@ -272,9 +463,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
                     this, CameraSelector.DEFAULT_BACK_CAMERA,
                     preview, analysis, videoCapture
                 )
-                if (detector?.isReady == true) {
-                    statusText.text = "实时感知中 · 单摄像头估算距离，不能替代驾驶判断"
-                }
+                refreshStatus()
             } catch (e: Exception) {
                 statusText.text = "摄像头启动失败：${e.message}"
             }
@@ -295,7 +484,10 @@ class MainActivity : AppCompatActivity(), LocationListener {
             runOnUiThread {
                 overlayView.detections = detections
                 srView.detections = detections
-                modelStatsText.text = "$modelName · ${inferenceMs}ms · 检出${detections.size}"
+                leftModelText.text = modelName
+                modelStatsText.text = "推理 ${inferenceMs}ms · 检出${detections.size}"
+                lastDetectCount = detections.size
+                refreshStatus()
                 evaluateFrontVehicleAlert(detections)
             }
         } catch (_: Exception) {
@@ -355,7 +547,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         }
         recordingStartedAt = System.currentTimeMillis()
         recordButton.text = "■ 停止录制"
-        statusText.text = "录制中 · 每段 $segmentMinutes 分钟循环，保留最近 6 段未锁定"
+        refreshStatus()
         scheduleSegmentRotation()
     }
 
@@ -391,7 +583,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         } else {
             userStoppedRecording = false
             recordButton.text = "● 开始录制"
-            statusText.text = "已停止录制，片段在「片段」里回放/保存"
+            refreshStatus()
         }
     }
 
@@ -416,18 +608,22 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     private fun cycleSegmentMinutes() {
         segmentMinutes = when (segmentMinutes) { 1 -> 2; 2 -> 3; else -> 1 }
-        segmentButton.text = "分段 $segmentMinutes 分钟"
+        segmentButton.text = "分段${segmentMinutes}分"
         if (recording != null) scheduleSegmentRotation()
     }
 
     private fun toggleDetect() {
         detectEnabled = !detectEnabled
-        detectButton.text = if (detectEnabled) "实时感知 开" else "实时感知 关"
+        detectButton.text = if (detectEnabled) "感知 开" else "感知 关"
         if (!detectEnabled) {
             overlayView.detections = emptyList()
             srView.detections = emptyList()
+            lastDetectCount = null
+            modelStatsText.text = "推理 -- ms · 检出 --"
             clearFrontVehicleAlert()
+            frontStateText.text = "感知已关"
         }
+        refreshStatus()
     }
 
     // ---------- 前车过近提示音 ----------
@@ -451,11 +647,53 @@ class MainActivity : AppCompatActivity(), LocationListener {
         overlayView.alertLevel = 0
         lastBeepLevel = 0
         extremeCloseLatched = false
+        lastFrontDistM = null
+        frontSpeedEstKmh = null
+        shownFrontDistM = null
+        if (::frontDistText.isInitialized) {
+            frontDistText.text = "-- m"
+            frontSpeedText.text = "前车速估算 -- km/h"
+            frontStateText.text = "未检测到前车"
+            alertBanner.visibility = View.GONE
+        }
     }
 
     /**
-     * 本车道前方最近车辆过近预警（距离为单目估算，仅作提醒）：
-     * 黄：距离<12m 或 TTC<2.5s；红：距离<6m 或 TTC<1.5s（TTC≈距离/自车速度）。
+     * 前车速估算：前车速 ≈ 自车 GPS 车速 + 估算距离变化率×3.6。
+     * 无自车速、样本间隔异常或距离跳变（疑似换目标）时返回 null 显示 --，
+     * 不用模拟值填充；结果做指数平滑抑制单目距离抖动。
+     */
+    private fun updateFrontEstimate(distM: Float, nowMs: Long): Float? {
+        val prevDist = lastFrontDistM
+        val egoKmh = speedKmh
+        var est = frontSpeedEstKmh
+        if (egoKmh == null) {
+            est = null
+        } else if (prevDist != null) {
+            val dtSec = (nowMs - lastFrontSampleAtMs) / 1000f
+            val jumpM = distM - prevDist
+            when {
+                kotlin.math.abs(jumpM) >= 15f -> est = null // 疑似换目标，重新积累
+                dtSec in 0.15f..2.0f -> {
+                    val relMs = jumpM / dtSec
+                    if (relMs in -25f..25f) {
+                        val raw = (egoKmh + relMs * 3.6f).coerceIn(0f, 200f)
+                        val prevEst = est
+                        est = if (prevEst == null) raw else prevEst * 0.65f + raw * 0.35f
+                    }
+                }
+            }
+        }
+        lastFrontDistM = distM
+        lastFrontSampleAtMs = nowMs
+        frontSpeedEstKmh = est
+        return est
+    }
+
+    /**
+     * 本车道前方最近车辆：右卡显示距离估算/前车速估算；过近时预警
+     * （距离为单目估算，仅作提醒）：黄：距离<12m 或 TTC<2.5s；
+     * 红：距离<6m 或 TTC<1.5s（TTC≈距离/自车速度）。
      * 同等级蜂鸣至少间隔 1s，升级立即鸣；车速<5km/h 不鸣（排队不吵），
      * 但距离极近<3m 时短鸣一次（离开区间后才可再鸣）。
      */
@@ -468,6 +706,15 @@ class MainActivity : AppCompatActivity(), LocationListener {
             return
         }
         val distM = front.distanceM
+        val now = System.currentTimeMillis()
+        val frontSpeedEst = updateFrontEstimate(distM, now)
+        shownFrontDistM = distM
+        frontDistText.text = "${distM.toInt()} m"
+        frontSpeedText.text = frontSpeedEst?.let {
+            "前车速估算 ${it.toInt()} km/h"
+        } ?: "前车速估算 -- km/h"
+        frontStateText.text = "本车道前车"
+
         val speed = speedKmh ?: 0f
         val speedMs = speed / 3.6f
         val ttcSec = if (speedMs > 0.5f) distM / speedMs else Float.MAX_VALUE
@@ -479,12 +726,24 @@ class MainActivity : AppCompatActivity(), LocationListener {
         srView.alertLevel = level
         srView.alertDistanceM = if (level > 0) distM else null
         overlayView.alertLevel = level
+        if (level > 0) {
+            alertBanner.text = if (level == 2) {
+                "⚠ 前车过近 · 估算${distM.toInt()}m"
+            } else {
+                "前车较近 · 估算${distM.toInt()}m"
+            }
+            alertBanner.background = pillBg(
+                if (level == 2) 0xE6E5484D.toInt() else 0xE6E8A13A.toInt(), 18
+            )
+            alertBanner.visibility = View.VISIBLE
+        } else {
+            alertBanner.visibility = View.GONE
+        }
         if (distM >= 3.5f) extremeCloseLatched = false
         if (level == 0 || !alertSoundEnabled) {
             if (level == 0) lastBeepLevel = 0
             return
         }
-        val now = System.currentTimeMillis()
         if (speed < 5f) {
             // 静止/低速：只在极近<3m 时短鸣一次
             if (distM < 3f && !extremeCloseLatched) {
@@ -526,8 +785,9 @@ class MainActivity : AppCompatActivity(), LocationListener {
     // ---------- 识别模型切换 ----------
     private fun updateModelButton() {
         val name = detector?.currentModel?.displayName ?: "Lite2"
-        modelButton.text = "模型 $name"
-        modelStatsText.text = name
+        modelButton.text = "模型$name"
+        leftModelText.text = name
+        modelStatsText.text = "推理 -- ms · 检出 --"
     }
 
     private fun showModelPicker() {
@@ -557,7 +817,10 @@ class MainActivity : AppCompatActivity(), LocationListener {
                         .putString(PREF_MODEL_ID, modelId).apply()
                     overlayView.detections = emptyList()
                     srView.detections = emptyList()
+                    lastDetectCount = null
+                    clearFrontVehicleAlert()
                     updateModelButton()
+                    refreshStatus()
                     Toast.makeText(
                         this, "已切换到 ${det.currentModel.description}",
                         Toast.LENGTH_SHORT
@@ -686,7 +949,18 @@ class MainActivity : AppCompatActivity(), LocationListener {
             if (::srView.isInitialized) srView.speedKmh = null
         }
         watermarkText.text = watermarkLine()
-        speedText.text = speedKmh?.let { "${it.toInt()} km/h" } ?: "-- km/h"
+        speedText.text = speedKmh?.let { "${it.toInt()}" } ?: "--"
+        gpsPillText.text = if (speedKmh != null) {
+            "GPS 车速 · v${appVersion()}"
+        } else {
+            "无定位 · v${appVersion()}"
+        }
+        // 前车数据超过 2.5 秒无新样本（感知停滞等）：清掉右卡/预警，不留旧值
+        if (shownFrontDistM != null &&
+            System.currentTimeMillis() - lastFrontSampleAtMs > 2500L
+        ) {
+            clearFrontVehicleAlert()
+        }
         if (recording != null) {
             val sec = (System.currentTimeMillis() - recordingStartedAt) / 1000
             recordButton.text = "■ 停止录制 ${sec / 60}:${"%02d".format(sec % 60)}"

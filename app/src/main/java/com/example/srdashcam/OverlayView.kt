@@ -8,7 +8,7 @@ import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.View
 
-/** 叠加在摄像头预览上的检测框层。坐标为归一化，按预览裁剪方式近似对齐。 */
+/** 叠加在摄像头小窗预览上的检测框层（竖屏直立画面）。坐标为归一化，按预览裁剪方式近似对齐；距离为单目估算并标注。 */
 class OverlayView @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null
 ) : View(context, attrs) {
@@ -34,7 +34,7 @@ class OverlayView @JvmOverloads constructor(
         style = Paint.Style.STROKE; strokeWidth = 5f
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textSize = 34f
+        color = Color.WHITE; textSize = 30f
         setShadowLayer(6f, 0f, 0f, Color.BLACK)
     }
 
@@ -54,9 +54,10 @@ class OverlayView @JvmOverloads constructor(
                 det.box.right * w, det.box.bottom * h
             )
             canvas.drawRect(rect, boxPaint)
-            val label = "${det.label} ${(det.confidence * 100).toInt()}% · 约${det.distanceM.toInt()}m"
+            val label = "${det.label} ${(det.confidence * 100).toInt()}% · 估算${det.distanceM.toInt()}m"
             val ty = (rect.top - 10f).coerceAtLeast(38f)
-            canvas.drawText(label, rect.left.coerceAtLeast(4f), ty, textPaint)
+            val labelX = rect.left.coerceIn(4f, (w - textPaint.measureText(label) - 4f).coerceAtLeast(4f))
+            canvas.drawText(label, labelX, ty, textPaint)
         }
         // 红色警告：实景画面边框红闪（约 2.5Hz）
         if (alertLevel == 2 && w > 0 && h > 0) {
