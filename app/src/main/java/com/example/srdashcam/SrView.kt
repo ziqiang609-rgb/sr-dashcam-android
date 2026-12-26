@@ -16,14 +16,15 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * openpilot 风格感知轨迹带（竖屏全屏背景，2.2）：
- * 浅紫渐变底、中间蓝色行驶轨迹带向远处（地平线）收窄、白虚线车道线、
- * 轨迹带上自车（近处）与检测到的前车/行人等目标（按估算距离落在带上）。
+ * 天神之眼风味 SR 界面（竖屏全屏背景，2.3）：
+ * 深色背景、本车银蓝车模在下方中央、车道线向远处收拢、蓝色引导带在车道中央、
+ * 周边车辆按真实检测位置落在路面上（远小近大）。
  *
- * 只显示感知结果，不控制车辆：轨迹带只是本车道位置示意，
- * 不是规划路径，也没有横向/纵向控制。数据为真实检测结果：
+ * 车道线为 LaneDetector 经典 CV 真实检出结果：检出才画，未检出/单侧如实显示，
+ * 不画假线；引导带双侧检出时跟随车道中央，未检出时只是居中示意带（低透明度）。
+ * 只显示感知结果，不控制车辆：引导带不是规划路径，没有横向/纵向控制。
  * 横向位置由检测框中心估算，纵向由单目估算距离映射（对数压缩）。
- * 没检测到目标时轨迹带上只有自车，不填充模拟目标。
+ * 没检测到目标时只有自车，不填充模拟目标。
  */
 class SrView @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null
@@ -31,6 +32,14 @@ class SrView @JvmOverloads constructor(
 
     @Volatile
     var detections: List<Detection> = emptyList()
+        set(value) {
+            field = value
+            postInvalidate()
+        }
+
+    /** 车道线检出结果（null=未检出，不画线）。 */
+    @Volatile
+    var laneLines: LaneLines? = null
         set(value) {
             field = value
             postInvalidate()
@@ -70,11 +79,11 @@ class SrView @JvmOverloads constructor(
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(38, 48, 72); textSize = dp(11f)
-        setShadowLayer(dp(3f), 0f, 0f, Color.argb(200, 255, 255, 255))
+        color = Color.rgb(232, 240, 252); textSize = dp(11f)
+        setShadowLayer(dp(3f), 0f, 0f, Color.argb(220, 0, 0, 0))
     }
     private val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(170, 60, 72, 100); textSize = dp(11f)
+        color = Color.argb(180, 170, 190, 220); textSize = dp(11f)
     }
 
     // 轨迹带几何（onDraw 内按当前尺寸计算）
@@ -122,16 +131,17 @@ class SrView @JvmOverloads constructor(
         val egoBob = sin(nowMs / 1000.0 * 12.6).toFloat() * bobAmp
 
         horizonY = h * 0.335f
-        egoY = h * 0.76f
+        egoY = h * 0.78f
         laneHalfBottom = w * 0.185f
         laneHalfTop = w * 0.022f
         val cx = w / 2f
 
         drawGround(canvas, w, h)
         drawRoad(canvas, w, h, cx)
-        drawPathBand(canvas, w, h, cx)
-        drawLaneDashes(canvas, w, h, cx)
-        drawPathArrows(canvas, h, cx)
+        drawGuideBand(canvas, w, h, cx)
+        drawDetectedLanes(canvas, w, h, cx)
+        drawRoadTexture(canvas, w, h, cx)
+        drawPathArrows(canvas, w, h, cx)
 
         // 检测目标（远的先画，近的后画，避免遮挡关系反了）
         for (det in detections.sortedByDescending { it.distanceM }) {
@@ -149,9 +159,9 @@ class SrView @JvmOverloads constructor(
                     drawCar(
                         canvas, x, y,
                         carW = carW, carH = carW * 2.05f,
-                        body = Color.rgb(248, 250, 252),
-                        bodyDark = Color.rgb(203, 212, 222),
-                        glass = Color.rgb(120, 135, 152),
+                        body = Color.rgb(214, 226, 240),
+                        bodyDark = Color.rgb(138, 158, 182),
+                        glass = Color.rgb(52, 72, 98),
                         risk = det.risk
                     )
                 }
@@ -169,19 +179,19 @@ class SrView @JvmOverloads constructor(
             }
         }
 
-        // 本车：深色俯视轿车，落在轨迹带近处（行驶时轻微浮动 + 车轮转动）
-        val egoCarW = w * 0.165f
+        // 本车：银蓝俯视轿车，下方中央（行驶时轻微浮动 + 车轮转动）
+        val egoCarW = w * 0.175f
         drawCar(
             canvas, cx, egoY + egoBob,
             carW = egoCarW, carH = egoCarW * 2.05f,
-            body = Color.rgb(34, 38, 46),
-            bodyDark = Color.rgb(12, 14, 18),
-            glass = Color.rgb(8, 10, 14),
+            body = Color.rgb(186, 210, 238),
+            bodyDark = Color.rgb(92, 132, 192),
+            glass = Color.rgb(24, 42, 68),
             risk = 0, ego = true, wheelAngleDeg = wheelAngleDeg
         )
 
         // 距离来源注明（单目估算），放在底部按钮上方左侧
-        val note = "距离为单目估算 · 仅感知显示，不控制车辆"
+        val note = "距离为单目估算 · 车道线未检出不绘制 · 仅感知显示"
         canvas.drawText(note, dp(14f), h - dp(126f), notePaint)
 
         // 红色警告：全屏红闪边框（约 2.5Hz）
@@ -200,23 +210,31 @@ class SrView @JvmOverloads constructor(
         }
     }
 
-    /** 浅紫渐变底（openpilot 参考图色调）：上浅下略深。 */
+    /** 深色底（天神之眼风味）：近黑蓝渐变 + 地平线微光。 */
     private fun drawGround(canvas: Canvas, w: Float, h: Float) {
         fill.shader = LinearGradient(
             0f, 0f, 0f, h,
             intArrayOf(
-                Color.rgb(233, 226, 244),
-                Color.rgb(216, 214, 240),
-                Color.rgb(188, 199, 232)
+                Color.rgb(4, 8, 18),
+                Color.rgb(8, 16, 32),
+                Color.rgb(13, 24, 44)
             ),
             floatArrayOf(0f, 0.5f, 1f),
             Shader.TileMode.CLAMP
         )
         canvas.drawRect(0f, 0f, w, h, fill)
         fill.shader = null
+        // 地平线蓝光晕
+        fill.shader = RadialGradient(
+            w / 2f, horizonY, w * 0.75f,
+            intArrayOf(Color.argb(70, 60, 130, 230), Color.argb(0, 60, 130, 230)),
+            null, Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(w / 2f, horizonY, w * 0.75f, fill)
+        fill.shader = null
     }
 
-    /** 路面梯形：比底色深一档的蓝灰，从地平线向底部展开。 */
+    /** 路面梯形：深色沥青，从地平线向底部展开。 */
     private fun drawRoad(canvas: Canvas, w: Float, h: Float, cx: Float) {
         val topHalf = w * 0.10f
         val bottomHalf = w * 0.62f
@@ -229,68 +247,110 @@ class SrView @JvmOverloads constructor(
         }
         fill.shader = LinearGradient(
             0f, horizonY, 0f, h,
-            intArrayOf(Color.argb(120, 150, 165, 205), Color.argb(185, 122, 142, 192)),
+            intArrayOf(Color.argb(150, 26, 38, 60), Color.argb(220, 18, 28, 46)),
             null, Shader.TileMode.CLAMP
         )
         canvas.drawPath(road, fill)
         fill.shader = null
     }
 
-    /** 蓝色行驶轨迹带：本车道示意带，向地平线收窄；白边线勾勒。 */
-    private fun drawPathBand(canvas: Canvas, w: Float, h: Float, cx: Float) {
+    /** 车道线归一化 x 在屏幕 y 处的透视映射 x（远端收拢、近端展开）。 */
+    private fun laneXAt(line: LaneLine, y: Float, w: Float, h: Float, cx: Float): Float {
+        val bottomY = h * 0.99f
+        val t = ((y - horizonY) / (bottomY - horizonY)).coerceIn(0f, 1f)
+        val normX = line.farX + (line.nearX - line.farX) * t
+        val scale = 0.55f + 0.60f * t
+        return cx + (normX - 0.5f) * w * scale
+    }
+
+    /** 引导带中心在 y 处的 x：双侧检出跟随车道中央，否则居中示意。 */
+    private fun guideCenterXAt(y: Float, w: Float, h: Float, cx: Float): Float {
+        val lanes = laneLines
+        val left = lanes?.left
+        val right = lanes?.right
+        return if (left != null && right != null) {
+            (laneXAt(left, y, w, h, cx) + laneXAt(right, y, w, h, cx)) / 2f
+        } else {
+            cx
+        }
+    }
+
+    /**
+     * 蓝色引导带：双侧检出时位于真实车道中央（两侧内缩），
+     * 未检出/单侧时为居中低透明示意带——不冒充检出车道。
+     */
+    private fun drawGuideBand(canvas: Canvas, w: Float, h: Float, cx: Float) {
+        val lanes = laneLines
+        val left = lanes?.left
+        val right = lanes?.right
+        val both = left != null && right != null
+        val bottomY = h * 0.99f
+        val topLeft: Float; val topRight: Float; val botLeft: Float; val botRight: Float
+        if (both) {
+            val tl = laneXAt(left!!, horizonY, w, h, cx)
+            val tr = laneXAt(right!!, horizonY, w, h, cx)
+            val bl = laneXAt(left, bottomY, w, h, cx)
+            val br = laneXAt(right, bottomY, w, h, cx)
+            topLeft = tl + (tr - tl) * 0.16f; topRight = tr - (tr - tl) * 0.16f
+            botLeft = bl + (br - bl) * 0.16f; botRight = br - (br - bl) * 0.16f
+        } else {
+            topLeft = cx - laneHalfAt(horizonY); topRight = cx + laneHalfAt(horizonY)
+            botLeft = cx - laneHalfAt(bottomY); botRight = cx + laneHalfAt(bottomY)
+        }
         val band = Path().apply {
-            moveTo(cx - laneHalfAt(horizonY), horizonY)
-            lineTo(cx + laneHalfAt(horizonY), horizonY)
-            lineTo(cx + laneHalfAt(h), h)
-            lineTo(cx - laneHalfAt(h), h)
+            moveTo(topLeft, horizonY)
+            lineTo(topRight, horizonY)
+            lineTo(botRight, bottomY)
+            lineTo(botLeft, bottomY)
             close()
         }
+        val alphaTop = if (both) 200 else 90
+        val alphaBot = if (both) 235 else 120
         fill.shader = LinearGradient(
             0f, horizonY, 0f, h,
-            intArrayOf(Color.rgb(96, 170, 255), Color.rgb(38, 118, 246)),
+            intArrayOf(
+                Color.argb(alphaTop, 70, 160, 255),
+                Color.argb(alphaBot, 30, 110, 240)
+            ),
             null, Shader.TileMode.CLAMP
         )
         canvas.drawPath(band, fill)
         fill.shader = null
-        // 轨迹带两侧白边线
-        stroke.color = Color.argb(220, 255, 255, 255)
-        stroke.strokeWidth = dp(2f)
-        canvas.drawLine(cx - laneHalfAt(horizonY), horizonY, cx - laneHalfAt(h), h, stroke)
-        canvas.drawLine(cx + laneHalfAt(horizonY), horizonY, cx + laneHalfAt(h), h, stroke)
     }
 
-    /**
-     * 相邻车道白虚线 + 路面横纹，随 GPS 车速向下滚动（2.1 动感保留）；
-     * 静止/无定位时 scrollPx 不变，画面静止。
-     */
-    private fun drawLaneDashes(canvas: Canvas, w: Float, h: Float, cx: Float) {
-        val dashLen = h * 0.045f
-        val period = h * 0.105f
-        val offset = scrollPx % period
-        stroke.color = Color.argb(200, 255, 255, 255)
-        stroke.strokeWidth = dp(2.5f)
-        for (side in listOf(-2f, 2f)) {
-            var y = horizonY - period + offset
-            while (y < h) {
-                val y1 = y.coerceAtLeast(horizonY)
-                val y2 = (y + dashLen).coerceAtMost(h)
-                if (y2 > y1) {
-                    canvas.drawLine(
-                        cx + side * laneHalfAt(y1), y1,
-                        cx + side * laneHalfAt(y2), y2, stroke
-                    )
-                }
-                y += period
-            }
+    /** 真实检出的车道线：发光白青线向远处收拢；未检出侧不画。 */
+    private fun drawDetectedLanes(canvas: Canvas, w: Float, h: Float, cx: Float) {
+        val lanes = laneLines ?: return
+        for (line in listOfNotNull(lanes.left, lanes.right)) {
+            val bottomY = h * 0.99f
+            val xTop = laneXAt(line, horizonY, w, h, cx)
+            val xBot = laneXAt(line, bottomY, w, h, cx)
+            // 光晕
+            stroke.color = Color.argb(90, 90, 200, 255)
+            stroke.strokeWidth = dp(9f)
+            stroke.strokeCap = Paint.Cap.ROUND
+            canvas.drawLine(xTop, horizonY, xBot, bottomY, stroke)
+            // 线芯（近粗远细近似：两段）
+            val midY = (horizonY + bottomY) / 2f
+            val xMid = laneXAt(line, midY, w, h, cx)
+            stroke.color = Color.argb(240, 235, 248, 255)
+            stroke.strokeWidth = dp(2f)
+            canvas.drawLine(xTop, horizonY, xMid, midY, stroke)
+            stroke.strokeWidth = dp(4.5f)
+            canvas.drawLine(xMid, midY, xBot, bottomY, stroke)
+            stroke.strokeCap = Paint.Cap.BUTT
         }
-        // 路面横向细纹（接缝感），随滚动下移
+    }
+
+    /** 路面横向细纹随 GPS 车速滚动（动感）；不画相邻车道假虚线。 */
+    private fun drawRoadTexture(canvas: Canvas, w: Float, h: Float, cx: Float) {
         val rowPeriod = h * 0.16f
         val rowOffset = scrollPx % rowPeriod
         var ry = horizonY - rowPeriod + rowOffset
         while (ry < h) {
             if (ry >= horizonY) {
                 val t = ((ry - horizonY) / (h - horizonY)).coerceIn(0f, 1f)
-                stroke.color = Color.argb((16 + t * 34).toInt(), 70, 90, 140)
+                stroke.color = Color.argb((14 + t * 30).toInt(), 120, 160, 220)
                 stroke.strokeWidth = dp(1f)
                 val half = w * (0.10f + t * 0.52f)
                 canvas.drawLine(cx - half, ry, cx + half, ry, stroke)
@@ -299,8 +359,8 @@ class SrView @JvmOverloads constructor(
         }
     }
 
-    /** 轨迹带上的白色前进箭头，随滚动下移；大小随透视缩放。 */
-    private fun drawPathArrows(canvas: Canvas, h: Float, cx: Float) {
+    /** 引导带上的白色前进箭头（跟随车道中央），随滚动下移。 */
+    private fun drawPathArrows(canvas: Canvas, w: Float, h: Float, cx: Float) {
         val period = h * 0.17f
         val offset = scrollPx % period
         fill.color = Color.argb(215, 255, 255, 255)
@@ -308,17 +368,18 @@ class SrView @JvmOverloads constructor(
         while (y < egoY - h * 0.04f) {
             if (y > horizonY + h * 0.02f) {
                 val s = perspScaleAt(y)
+                val acx = guideCenterXAt(y, w, h, cx)
                 val aw = laneHalfAt(y) * 0.42f          // 箭头半宽
                 val ah = dp(26f) * s                    // 箭头高
                 val shaftHalf = aw * 0.36f
                 val arrow = Path().apply {
-                    moveTo(cx, y - ah / 2)
-                    lineTo(cx + aw, y + ah * 0.08f)
-                    lineTo(cx + shaftHalf, y + ah * 0.08f)
-                    lineTo(cx + shaftHalf, y + ah / 2)
-                    lineTo(cx - shaftHalf, y + ah / 2)
-                    lineTo(cx - shaftHalf, y + ah * 0.08f)
-                    lineTo(cx - aw, y + ah * 0.08f)
+                    moveTo(acx, y - ah / 2)
+                    lineTo(acx + aw, y + ah * 0.08f)
+                    lineTo(acx + shaftHalf, y + ah * 0.08f)
+                    lineTo(acx + shaftHalf, y + ah / 2)
+                    lineTo(acx - shaftHalf, y + ah / 2)
+                    lineTo(acx - shaftHalf, y + ah * 0.08f)
+                    lineTo(acx - aw, y + ah * 0.08f)
                     close()
                 }
                 canvas.drawPath(arrow, fill)
@@ -356,7 +417,7 @@ class SrView @JvmOverloads constructor(
         }
 
         // 柔和阴影
-        fill.color = Color.argb(70, 40, 55, 100)
+        fill.color = Color.argb(110, 0, 0, 0)
         canvas.drawRoundRect(
             RectF(left + dp(2f), top + dp(5f), right + dp(2f), bottom + dp(6f)), radius, radius, fill
         )
@@ -391,7 +452,7 @@ class SrView @JvmOverloads constructor(
         fill.shader = null
 
         // 车身边缘（浅底上白车靠描边区分）
-        stroke.color = if (ego) Color.argb(140, 200, 215, 235) else Color.argb(150, 110, 128, 152)
+        stroke.color = if (ego) Color.argb(200, 190, 220, 255) else Color.argb(160, 90, 115, 150)
         stroke.strokeWidth = dp(1.2f)
         canvas.drawRoundRect(RectF(left, top, right, bottom), radius, radius, stroke)
 
@@ -456,19 +517,19 @@ class SrView @JvmOverloads constructor(
 
     /** 行人小标记：圆点头 + 身体，带阴影与风险色环（scale 已含密度）。 */
     private fun drawPedestrian(canvas: Canvas, x: Float, y: Float, scale: Float, risk: Int) {
-        fill.color = Color.argb(70, 40, 55, 100)
+        fill.color = Color.argb(110, 0, 0, 0)
         canvas.drawOval(RectF(x - 7f * scale, y + 8f * scale, x + 8f * scale, y + 15f * scale), fill)
         if (risk > 0) {
             stroke.color = if (risk == 2) Color.rgb(255, 80, 65) else Color.rgb(255, 170, 30)
             stroke.strokeWidth = 1.6f * scale
             canvas.drawCircle(x, y, 13f * scale, stroke)
         }
-        fill.color = Color.rgb(250, 251, 253)
+        fill.color = Color.rgb(226, 236, 248)
         canvas.drawCircle(x, y - 7f * scale, 5f * scale, fill) // 头
-        stroke.color = Color.argb(150, 110, 128, 152)
+        stroke.color = Color.argb(160, 90, 115, 150)
         stroke.strokeWidth = 1f * scale
         canvas.drawCircle(x, y - 7f * scale, 5f * scale, stroke)
-        fill.color = Color.rgb(250, 251, 253)
+        fill.color = Color.rgb(226, 236, 248)
         canvas.drawRoundRect(
             RectF(x - 4.5f * scale, y - 2f * scale, x + 4.5f * scale, y + 12f * scale),
             4f * scale, 4f * scale, fill
@@ -481,7 +542,7 @@ class SrView @JvmOverloads constructor(
 
     /** 两轮车标记：细长车身 + 骑行者点（scale 已含密度）。 */
     private fun drawTwoWheeler(canvas: Canvas, x: Float, y: Float, scale: Float, risk: Int) {
-        fill.color = Color.argb(70, 40, 55, 100)
+        fill.color = Color.argb(110, 0, 0, 0)
         canvas.drawRoundRect(
             RectF(x - 4f * scale, y - 17f * scale, x + 6f * scale, y + 20f * scale),
             4f * scale, 4f * scale, fill
@@ -491,12 +552,12 @@ class SrView @JvmOverloads constructor(
             stroke.strokeWidth = 1.6f * scale
             canvas.drawCircle(x, y, 15f * scale, stroke)
         }
-        fill.color = Color.rgb(242, 245, 249)
+        fill.color = Color.rgb(214, 226, 240)
         canvas.drawRoundRect(
             RectF(x - 3.5f * scale, y - 19f * scale, x + 3.5f * scale, y + 19f * scale),
             3.5f * scale, 3.5f * scale, fill
         )
-        stroke.color = Color.argb(150, 110, 128, 152)
+        stroke.color = Color.argb(160, 90, 115, 150)
         stroke.strokeWidth = 1f * scale
         canvas.drawRoundRect(
             RectF(x - 3.5f * scale, y - 19f * scale, x + 3.5f * scale, y + 19f * scale),
@@ -508,7 +569,7 @@ class SrView @JvmOverloads constructor(
 
     /** 交通灯/停车标志小标记（scale 已含密度）。 */
     private fun drawSign(canvas: Canvas, x: Float, y: Float, scale: Float, labelEn: String) {
-        fill.color = Color.argb(70, 40, 55, 100)
+        fill.color = Color.argb(110, 0, 0, 0)
         canvas.drawOval(RectF(x - 6f * scale, y + 7f * scale, x + 7f * scale, y + 13f * scale), fill)
         if (labelEn == "traffic light") {
             fill.color = Color.rgb(34, 37, 42)

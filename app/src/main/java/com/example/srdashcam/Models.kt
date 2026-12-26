@@ -33,3 +33,31 @@ data class Clip(
     val sizeBytes: Long,
     val lastModified: Long
 )
+
+/**
+ * 一条检出的车道线（归一化 x，相对摄像头画面宽 0..1）。
+ * nearX：画面底部（近端，y≈1.0）处 x；farX：远端（y≈0.45，地平线附近）处 x。
+ * confidence：0..1，由拟合点数/残差/边缘强度综合，经典 CV 估计，非模型概率。
+ */
+data class LaneLine(
+    val nearX: Float,
+    val farX: Float,
+    val confidence: Float
+)
+
+/**
+ * 一帧车道线检测结果。left/right 任一可为 null（该侧未检出，不编造）；
+ * 两侧都 null 时调用方应传 null 而不是空对象，界面显示「未检出」。
+ */
+data class LaneLines(
+    val left: LaneLine?,
+    val right: LaneLine?
+) {
+    /** 界面如实状态文案：已识别 / 单侧 / 未检出。 */
+    val statusText: String
+        get() = when {
+            left != null && right != null -> "已识别"
+            left != null || right != null -> "单侧"
+            else -> "未检出"
+        }
+}

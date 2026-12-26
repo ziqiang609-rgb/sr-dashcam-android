@@ -28,6 +28,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.EditText
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
@@ -57,10 +58,12 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * SR 行车记录仪 2.2（openpilot 风格竖屏界面）：
- * 全屏蓝色轨迹带感知显示（真实检测）+ 左上大号 GPS 车速 + 左右半透明参数卡
+ * SR 行车记录仪 2.3（天神之眼风味竖屏界面）：
+ * 深色全屏 SR 感知（真实检测 + 经典 CV 车道线，检不出不画假线）+ 顶部中央
+ * 「SR 感知中」徽章 + 左上大号 GPS 车速 + 左右半透明参数卡
  * （左：模型/推理耗时/检出数；右：前车距离估算/前车速估算）+ 右下摄像头小窗
- * （实景 + 检测框 + 水印）+ 底部两行按钮（录制/锁定一屏可见）。
+ * （实景 + 检测框 + 水印）+ 底部按钮（录制/锁定/分段/感知/模型/提示音/片段/
+ * 车机发送/服务器）。车机发送：手机算感知、帧推送到可配置服务器供车机网页显示。
  * 只显示感知，不控制车辆；无定位车速显示 --，距离/前车速均为估算并标注。
  */
 class MainActivity : AppCompatActivity(), LocationListener {
@@ -83,7 +86,29 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private lateinit var frontSpeedText: TextView
     private lateinit var frontStateText: TextView
     private lateinit var alertBanner: TextView
+    private lateinit var badgeText: TextView
+    private lateinit var laneText: TextView
+    private lateinit var senderButton: Button
+    private lateinit var senderPanel: LinearLayout
+    private lateinit var senderCodeText: TextView
+    private lateinit var senderStatusText: TextView
     private var lastDetectCount: Int? = null
+
+    // 车道线（经典 CV）与车机发送
+    private val laneDetector = LaneDetector()
+    // lazy：回调里要读 sender.isActive，避免初始化期自引用
+    private val sender: Sender by lazy { Sender { status, code ->
+        if (::senderStatusText.isInitialized) {
+            senderStatusText.text = status
+            senderCodeText.text = code ?: ""
+            senderCodeText.visibility = if (code.isNullOrBlank()) View.GONE else View.VISIBLE
+            senderPanel.visibility =
+                if (sender.isActive || code != null) View.VISIBLE else View.GONE
+            if (::senderButton.isInitialized) {
+                senderButton.text = if (sender.isActive) "车机发送 开" else "车机发送 关"
+            }
+        } }
+    }
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var detector: Detector? = null
@@ -152,7 +177,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         clockHandler.post(clockRunnable)
     }
 
-    // ---------- UI（2.2 openpilot 风格竖屏） ----------
+    // ---------- UI（2.3 天神之眼风味深色竖屏） ----------
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun pillBg(color: Int, radiusDp: Int = 24): GradientDrawable =
@@ -163,9 +188,9 @@ class MainActivity : AppCompatActivity(), LocationListener {
         }
 
     private fun appVersion(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "2.2"
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "2.3"
     } catch (_: Exception) {
-        "2.2"
+        "2.3"
     }
 
     private fun buildUi() {
@@ -175,7 +200,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         val cardTopDp = (heightDp * 0.32f).toInt().coerceIn(228, 262)
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(0xFFE9E2F4.toInt())
+            setBackgroundColor(0xFF050A14.toInt())
         }
 
         // 全屏轨迹带背景（感知显示）
@@ -197,7 +222,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         }
         statusText = TextView(this).apply {
             text = "● 感知中"
-            setTextColor(0xFF2E7D4F.toInt()); textSize = 14f
+            setTextColor(0xFF5FD68B.toInt()); textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
         }
         val speedRow = LinearLayout(this).apply {
@@ -206,27 +231,79 @@ class MainActivity : AppCompatActivity(), LocationListener {
         }
         speedText = TextView(this).apply {
             text = "--"
-            setTextColor(0xFF1B2436.toInt()); textSize = 76f
+            setTextColor(0xFFFFFFFF.toInt()); textSize = 76f
             typeface = Typeface.DEFAULT_BOLD
             includeFontPadding = false
         }
         val speedUnit = TextView(this).apply {
             text = " km/h"
-            setTextColor(0xFF5A6B8C.toInt()); textSize = 18f
+            setTextColor(0xFF9FB4D8.toInt()); textSize = 18f
             setPadding(0, 0, 0, dp(12))
         }
         speedRow.addView(speedText); speedRow.addView(speedUnit)
         gpsPillText = TextView(this).apply {
             text = "无定位 · v${appVersion()}"
-            setTextColor(0xFF3D4E73.toInt()); textSize = 12f
-            background = pillBg(0xB3FFFFFF.toInt(), 14)
+            setTextColor(0xFFD6E4F8.toInt()); textSize = 12f
+            background = pillBg(0xB3121E33.toInt(), 14)
             setPadding(dp(10), dp(3), dp(10), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(4) }
         }
-        topLeft.addView(statusText); topLeft.addView(speedRow); topLeft.addView(gpsPillText)
+        laneText = TextView(this).apply {
+            text = "车道线：未检出"
+            setTextColor(0xFFD6E4F8.toInt()); textSize = 12f
+            background = pillBg(0xB3121E33.toInt(), 14)
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        topLeft.addView(statusText); topLeft.addView(speedRow)
+        topLeft.addView(gpsPillText); topLeft.addView(laneText)
         root.addView(topLeft)
+
+        // 顶部中央「SR 感知中」徽章（状态随感知开关/模型如实变化）
+        badgeText = TextView(this).apply {
+            text = "SR 感知中"
+            setTextColor(0xFFFFFFFF.toInt()); textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            background = pillBg(0xCC1E6FE8.toInt(), 20)
+            setPadding(dp(18), dp(6), dp(18), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = dp(16) }
+        }
+        root.addView(badgeText)
+
+        // 车机发送面板：配对码大字 + 状态（发送时显示，徽章下方居中）
+        senderPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            background = pillBg(0xD9121E33.toInt(), 18)
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = dp(58) }
+        }
+        senderCodeText = TextView(this).apply {
+            text = ""
+            setTextColor(0xFFFFFFFF.toInt()); textSize = 40f
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        senderStatusText = TextView(this).apply {
+            text = ""
+            setTextColor(0xFFBFD2F0.toInt()); textSize = 12f
+            gravity = Gravity.CENTER
+        }
+        senderPanel.addView(senderCodeText); senderPanel.addView(senderStatusText)
+        root.addView(senderPanel)
 
         // 左参数卡：模型名 / 推理耗时 / 检出数（真实值）
         val leftCard = cardLayout(Gravity.TOP or Gravity.START, cardTopDp)
@@ -313,7 +390,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         ) { toggleRecording() }
         val lockButton = controlButton(
             "🔒 紧急锁定", weight = 1f, heightDp = 52,
-            bg = 0xD91B2436.toInt(), fg = 0xFFFFFFFF.toInt(), sizeSp = 16f
+            bg = 0xD92A3B5C.toInt(), fg = 0xFFFFFFFF.toInt(), sizeSp = 16f
         ) { lockCurrent() }
         row1.addView(recordButton); row1.addView(lockButton)
         controls.addView(row1)
@@ -332,6 +409,17 @@ class MainActivity : AppCompatActivity(), LocationListener {
         listOf(segmentButton, detectButton, modelButton, soundButton, clipsButton)
             .forEach { row2.addView(it) }
         controls.addView(row2)
+
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        senderButton = smallButton("车机发送 关") { toggleSender() }
+        val serverButton = smallButton("服务器设置") { showServerSettings() }
+        row3.addView(senderButton); row3.addView(serverButton)
+        controls.addView(row3)
         root.addView(controls)
 
         setContentView(root)
@@ -340,7 +428,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private fun cardLayout(cardGravity: Int, topDp: Int): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillBg(0xA6FFFFFF.toInt(), 18) // 半透明白卡
+            background = pillBg(0xA6121E33.toInt(), 18) // 半透明深色卡
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = FrameLayout.LayoutParams(dp(140),
                 ViewGroup.LayoutParams.WRAP_CONTENT, cardGravity).apply {
@@ -351,20 +439,20 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     private fun cardTitle(text: String, alignEnd: Boolean): TextView = TextView(this).apply {
         this.text = text
-        setTextColor(0xFF71809E.toInt()); textSize = 12f
+        setTextColor(0xFF8FA5C8.toInt()); textSize = 12f
         if (alignEnd) textAlignment = View.TEXT_ALIGNMENT_TEXT_END
     }
 
     private fun cardValue(text: String, alignEnd: Boolean): TextView = TextView(this).apply {
         this.text = text
-        setTextColor(0xFF1B2436.toInt()); textSize = 24f
+        setTextColor(0xFFFFFFFF.toInt()); textSize = 24f
         typeface = Typeface.DEFAULT_BOLD
         if (alignEnd) textAlignment = View.TEXT_ALIGNMENT_TEXT_END
     }
 
     private fun cardSub(text: String, alignEnd: Boolean): TextView = TextView(this).apply {
         this.text = text
-        setTextColor(0xFF46587A.toInt()); textSize = 13f
+        setTextColor(0xFFBFD2F0.toInt()); textSize = 13f
         setPadding(0, dp(3), 0, 0)
         if (alignEnd) textAlignment = View.TEXT_ALIGNMENT_TEXT_END
     }
@@ -389,7 +477,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private fun smallButton(text: String, onClick: () -> Unit): Button =
         controlButton(
             text, weight = 1f, heightDp = 44,
-            bg = 0xC7FFFFFF.toInt(), fg = 0xFF26324D.toInt(), sizeSp = 12.5f,
+            bg = 0xC7121E33.toInt(), fg = 0xFFE4EEFC.toInt(), sizeSp = 12.5f,
             onClick = onClick
         )
 
@@ -405,8 +493,14 @@ class MainActivity : AppCompatActivity(), LocationListener {
             else -> "● ${rec}感知中 · 检出$lastDetectCount"
         }
         statusText.setTextColor(
-            if (detectEnabled) 0xFF2E7D4F.toInt() else 0xFF71809E.toInt()
+            if (detectEnabled) 0xFF5FD68B.toInt() else 0xFF8FA5C8.toInt()
         )
+        if (::badgeText.isInitialized) {
+            badgeText.text = if (detectEnabled) "SR 感知中" else "SR 感知已关"
+            badgeText.background = pillBg(
+                if (detectEnabled) 0xCC1E6FE8.toInt() else 0xCC3A4A66.toInt(), 20
+            )
+        }
     }
 
     // ---------- 权限 ----------
@@ -472,18 +566,35 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     private fun analyzeFrame(proxy: ImageProxy) {
         try {
-            if (!detectEnabled || detector?.isReady != true) return
+            if (!detectEnabled) return
             val now = System.currentTimeMillis()
             if (now - lastDetectAt < 300) return // 节流约 3fps 推理
             lastDetectAt = now
             val bitmap = imageProxyToBitmap(proxy) ?: return
-            val detections = detector!!.detect(bitmap)
+            // 车道线经典 CV（内部再节流约 250ms）；模型未就绪时车道线仍可检
+            val lanes = laneDetector.detect(bitmap)
+            val det = detector
+            val detections = if (det?.isReady == true) det.detect(bitmap) else emptyList()
             bitmap.recycle()
-            val modelName = detector!!.currentModel.displayName
-            val inferenceMs = detector!!.lastInferenceMs
+            val modelName = det?.currentModel?.displayName ?: "--"
+            val inferenceMs = det?.lastInferenceMs ?: 0L
+            // 车机发送：节流在 Sender 内（约 400ms），未开时直接跳过
+            if (sender.isActive) {
+                sender.pushFrame(
+                    Sender.buildFrame(
+                        speedKmh = speedKmh,
+                        model = modelName,
+                        inferMs = if (det?.isReady == true) inferenceMs else null,
+                        detections = detections,
+                        lanes = lanes
+                    )
+                )
+            }
             runOnUiThread {
                 overlayView.detections = detections
                 srView.detections = detections
+                srView.laneLines = lanes
+                laneText.text = "车道线：${lanes?.statusText ?: "未检出"}"
                 leftModelText.text = modelName
                 modelStatsText.text = "推理 ${inferenceMs}ms · 检出${detections.size}"
                 lastDetectCount = detections.size
@@ -618,6 +729,8 @@ class MainActivity : AppCompatActivity(), LocationListener {
         if (!detectEnabled) {
             overlayView.detections = emptyList()
             srView.detections = emptyList()
+            srView.laneLines = null
+            laneText.text = "车道线：未检出"
             lastDetectCount = null
             modelStatsText.text = "推理 -- ms · 检出 --"
             clearFrontVehicleAlert()
@@ -836,6 +949,54 @@ class MainActivity : AppCompatActivity(), LocationListener {
         }
     }
 
+    // ---------- 车机发送模式 ----------
+    private fun senderBase(): String =
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(PREF_SENDER_BASE, "") ?: ""
+
+    private fun toggleSender() {
+        if (sender.isActive) {
+            sender.stop()
+            return
+        }
+        val base = senderBase()
+        if (Sender.normalizeBase(base).isEmpty()) {
+            Toast.makeText(this, "未配置服务器地址，先填写", Toast.LENGTH_SHORT).show()
+            showServerSettings()
+            return
+        }
+        senderPanel.visibility = View.VISIBLE
+        senderStatusText.text = "正在连接服务器…"
+        sender.start(base)
+    }
+
+    /** 服务器地址设置：存 SharedPreferences；改完若正在发送需关开一次生效。 */
+    private fun showServerSettings() {
+        val input = EditText(this).apply {
+            setText(senderBase())
+            hint = "如 http://192.168.1.10:8080（占位示例，填你的服务器）"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("车机发送服务器地址")
+            .setMessage("手机把感知帧推送到该地址，车机网页输入配对码显示。留空 = 未配置。")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                val value = input.text.toString().trim()
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(PREF_SENDER_BASE, value).apply()
+                Toast.makeText(
+                    this,
+                    if (value.isEmpty()) "已清空（未配置）"
+                    else if (sender.isActive) "已保存，关开一次「车机发送」生效"
+                    else "已保存，点「车机发送」开始",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     // ---------- 片段列表 ----------
     private fun showClips() {
         val clips = clipStore.listClips()
@@ -984,6 +1145,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         alertHandler.removeCallbacksAndMessages(null)
         toneGenerator?.release()
         toneGenerator = null
+        sender.shutdown()
         detector?.close()
         analysisExecutor.shutdown()
         super.onDestroy()
@@ -994,6 +1156,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
         private const val PREFS_NAME = "sr_dashcam"
         private const val PREF_MODEL_ID = "model_id"
         private const val PREF_ALERT_SOUND = "alert_sound"
+        private const val PREF_SENDER_BASE = "sender_base"
         private val FRONT_VEHICLE_LABELS = setOf("car", "truck", "bus", "motorcycle")
         private val REQUIRED_PERMISSIONS = arrayOf(
             Manifest.permission.CAMERA,
